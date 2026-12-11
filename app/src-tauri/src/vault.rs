@@ -1,0 +1,662 @@
+//! Vault file format.
+//!
+//! ```text
+//! "LVAULT01"            8-byte magic
+//! u32 LE                header length
+//! header (JSON)         KDF params, key slots, flags — not secret, but authenticated
+//! nonce (12 bytes)
+//! ciphertext + tag      AES-256-GCM(DEK, payload JSON, aad = magic || len || header)
+//! ```
+//!
+//! A random 256-bit data key (DEK) encrypts the payload. The DEK is stored "wrapped"
+//! (encrypted) in key slots: one slot keyed from the master password (+ optional key file),
+//! one slot keyed from the recovery key. Changing the password only rewraps the DEK.
+//! Any change to the header invalidates the payload tag, so the header cannot be edited.
+
+use crate::crypto::{self, CryptoError, KdfParams, Key};
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use zeroize::Zeroizing;
+
+pub const MAGIC: &[u8; 8] = b"LVAULT01";
+const SLOT_PASSWORD: &str = "password";
+const SLOT_RECOVERY: &str = "recovery";
+
+#[derive(Debug, thiserror::Error)]
+pub enum VaultError {
+    #[error("Wrong password or key file")]
+    WrongCredentials,
+    #[error("Wrong recovery key")]
+    WrongRecoveryKey,
+    #[error("This file is not a vault")]
+    NotAVault,
+    #[error("The vault file is damaged or has been modified")]
+    Corrupt,
+    #[error("File error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("Encryption error")]
+    Crypto(#[from] CryptoError),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Slot {
+    pub kind: String,
+    pub salt: String,
+    pub nonce: String,
+    pub wrapped: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Header {
+    pub format: u32,
+    pub kdf: KdfParams,
+    /// true when the password slot also requires a key file
+    pub keyfile: bool,
+    pub slots: Vec<Slot>,
+    pub created: u64,
+}
+
+pub fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn slot_aad(kind: &str) -> Vec<u8> {
+    format!("lvault-slot:{kind}").into_bytes()
+}
+
+fn make_slot(kind: &str, secret: &[u8], dek: &[u8; 32], kdf: &KdfParams) -> Result<Slot, VaultError> {
+    let salt = crypto::random_bytes::<32>();
+    let kek = crypto::derive_key(secret, &salt, kdf)?;
+    let (nonce, wrapped) = crypto::seal(&kek, dek, &slot_aad(kind))?;
+    Ok(Slot { kind: kind.into(), salt: B64.encode(salt), nonce: B64.encode(nonce), wrapped: B64.encode(wrapped) })
+}
+
+fn unwrap_slot(slot: &Slot, secret: &[u8], kdf: &KdfParams) -> Option<Key> {
+    let salt = B64.decode(&slot.salt).ok()?;
+    let nonce = B64.decode(&slot.nonce).ok()?;
+    let wrapped = B64.decode(&slot.wrapped).ok()?;
+    let kek = crypto::derive_key(secret, &salt, kdf).ok()?;
+    let dek = crypto::open(&kek, &nonce, &wrapped, &slot_aad(&slot.kind)).ok()?;
+    if dek.len() != 32 {
+        return None;
+    }
+    let mut k = Zeroizing::new([0u8; 32]);
+    k.copy_from_slice(&dek);
+    Some(k)
+}
+
+impl Header {
+    fn slot(&self, kind: &str) -> Option<&Slot> {
+        self.slots.iter().find(|s| s.kind == kind)
+    }
+    fn set_slot(&mut self, slot: Slot) {
+        self.slots.retain(|s| s.kind != slot.kind);
+        self.slots.push(slot);
+    }
+}
+
+/// A freshly created vault: header, data key and the one-time recovery key to show the user.
+pub struct NewVault {
+    pub header: Header,
+    pub dek: Key,
+    pub recovery_key: String,
+}
+
+pub fn create(password: &str, keyfile: Option<&[u8]>, kdf: KdfParams) -> Result<NewVault, VaultError> {
+    let dek: Key = Zeroizing::new(crypto::random_bytes::<32>());
+    let recovery_key = crypto::new_recovery_key();
+    let pw = crypto::composite_secret(password, keyfile);
+    let rk = crypto::normalize_recovery_key(&recovery_key);
+    let header = Header {
+        format: 1,
+        kdf,
+        keyfile: keyfile.is_some(),
+        slots: vec![make_slot(SLOT_PASSWORD, &pw, &dek, &kdf)?, make_slot(SLOT_RECOVERY, rk.as_bytes(), &dek, &kdf)?],
+        created: now_secs(),
+    };
+    Ok(NewVault { header, dek, recovery_key })
+}
+
+/// Serialises header + encrypted payload into the on-disk byte layout.
+pub fn encode(header: &Header, dek: &[u8; 32], payload: &[u8]) -> Result<Vec<u8>, VaultError> {
+    let hjson = serde_json::to_vec(header).map_err(|_| VaultError::Corrupt)?;
+    let mut out = Vec::with_capacity(16 + hjson.len() + payload.len() + 28);
+    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(&(hjson.len() as u32).to_le_bytes());
+    out.extend_from_slice(&hjson);
+    let (nonce, ct) = crypto::seal(dek, payload, &out)?;
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
+/// The header is only authenticated after the DEK is unwrapped, so its KDF parameters are
+/// attacker-controlled when Argon2 runs. Bound them so a crafted file cannot make us allocate
+/// gigabytes or spin for hours (DoS / abort on allocation failure).
+fn kdf_sane(k: &KdfParams) -> bool {
+    (8..=1024 * 1024).contains(&k.m) && (1..=64).contains(&k.t) && (1..=16).contains(&k.p)
+}
+
+/// (header, authenticated bytes, nonce, ciphertext)
+pub type Parsed<'a> = (Header, &'a [u8], &'a [u8], &'a [u8]);
+
+/// Splits the file into (header, aad, nonce, ciphertext) without decrypting.
+pub fn parse(bytes: &[u8]) -> Result<Parsed<'_>, VaultError> {
+    if bytes.len() < 12 || &bytes[..8] != MAGIC {
+        return Err(VaultError::NotAVault);
+    }
+    let hlen = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    let hend = 12usize.checked_add(hlen).ok_or(VaultError::Corrupt)?;
+    if bytes.len() < hend.checked_add(12 + 16).ok_or(VaultError::Corrupt)? {
+        return Err(VaultError::Corrupt);
+    }
+    let header: Header = serde_json::from_slice(&bytes[12..hend]).map_err(|_| VaultError::Corrupt)?;
+    if header.format != 1 || !kdf_sane(&header.kdf) {
+        return Err(VaultError::Corrupt);
+    }
+    Ok((header, &bytes[..hend], &bytes[hend..hend + 12], &bytes[hend + 12..]))
+}
+
+pub fn read_header(bytes: &[u8]) -> Result<Header, VaultError> {
+    Ok(parse(bytes)?.0)
+}
+
+pub fn decrypt_with_dek(bytes: &[u8], dek: &[u8; 32]) -> Result<(Header, Zeroizing<Vec<u8>>), VaultError> {
+    let (header, aad, nonce, ct) = parse(bytes)?;
+    let pt = crypto::open(dek, nonce, ct, aad).map_err(|_| VaultError::Corrupt)?;
+    Ok((header, pt))
+}
+
+pub fn open_with_password(bytes: &[u8], password: &str, keyfile: Option<&[u8]>) -> Result<(Header, Key, Zeroizing<Vec<u8>>), VaultError> {
+    let header = read_header(bytes)?;
+    let slot = header.slot(SLOT_PASSWORD).ok_or(VaultError::Corrupt)?;
+    let secret = crypto::composite_secret(password, if header.keyfile { keyfile } else { None });
+    if header.keyfile && keyfile.is_none() {
+        return Err(VaultError::WrongCredentials);
+    }
+    let dek = unwrap_slot(slot, &secret, &header.kdf).ok_or(VaultError::WrongCredentials)?;
+    let (header, pt) = decrypt_with_dek(bytes, &dek)?;
+    Ok((header, dek, pt))
+}
+
+pub fn open_with_recovery(bytes: &[u8], recovery_key: &str) -> Result<(Header, Key, Zeroizing<Vec<u8>>), VaultError> {
+    let header = read_header(bytes)?;
+    let slot = header.slot(SLOT_RECOVERY).ok_or(VaultError::WrongRecoveryKey)?;
+    let rk = crypto::normalize_recovery_key(recovery_key);
+    let dek = unwrap_slot(slot, rk.as_bytes(), &header.kdf).ok_or(VaultError::WrongRecoveryKey)?;
+    let (header, pt) = decrypt_with_dek(bytes, &dek)?;
+    Ok((header, dek, pt))
+}
+
+/// Replaces the password slot (new password and/or key file). Recovery slot is untouched.
+pub fn rewrap_password(header: &Header, dek: &[u8; 32], password: &str, keyfile: Option<&[u8]>) -> Result<Header, VaultError> {
+    let mut h = header.clone();
+    let secret = crypto::composite_secret(password, keyfile);
+    h.set_slot(make_slot(SLOT_PASSWORD, &secret, dek, &h.kdf)?);
+    h.keyfile = keyfile.is_some();
+    Ok(h)
+}
+
+/// Issues a new recovery key, invalidating the old one.
+pub fn rewrap_recovery(header: &Header, dek: &[u8; 32]) -> Result<(Header, String), VaultError> {
+    let mut h = header.clone();
+    let key = crypto::new_recovery_key();
+    let rk = crypto::normalize_recovery_key(&key);
+    h.set_slot(make_slot(SLOT_RECOVERY, rk.as_bytes(), dek, &h.kdf)?);
+    Ok((h, key))
+}
+
+/// Crash-safe write: write to a temp file in the same folder, flush to disk, read it back and
+/// verify it decrypts, then atomically replace the old file. A crash at any point leaves
+/// either the old or the new vault intact, never a half-written one.
+pub fn write_atomic(path: &Path, header: &Header, dek: &[u8; 32], payload: &[u8]) -> Result<(), VaultError> {
+    let bytes = encode(header, dek, payload)?;
+    let dir = path.parent().ok_or(VaultError::Corrupt)?;
+    fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(
+        ".{}.tmp-{}",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("vault"),
+        hex(&crypto::random_bytes::<4>())
+    ));
+    {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+    }
+    let verify = fs::read(&tmp)?;
+    match decrypt_with_dek(&verify, dek) {
+        Ok((_, pt)) if pt.as_slice() == payload => {}
+        _ => {
+            let _ = fs::remove_file(&tmp);
+            return Err(VaultError::Corrupt);
+        }
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Folder holding rotating backups for a vault: `<dir>/<stem>-backups/`.
+pub fn backup_dir(vault: &Path) -> PathBuf {
+    let stem = vault.file_stem().and_then(|s| s.to_str()).unwrap_or("vault");
+    vault.with_file_name(format!("{stem}-backups"))
+}
+
+fn stamp() -> String {
+    // UTC timestamp, sortable, plus a random suffix so two saves in one second never collide.
+    let s = now_secs();
+    let (d, rem) = (s / 86400, s % 86400);
+    let (y, m, dd) = civil_from_days(d as i64);
+    format!(
+        "{y:04}{m:02}{dd:02}-{:02}{:02}{:02}-{}",
+        rem / 3600,
+        (rem / 60) % 60,
+        rem % 60,
+        hex(&crypto::random_bytes::<2>())
+    )
+}
+
+/// Howard Hinnant's days→civil date algorithm (UTC).
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z.rem_euclid(146097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (yoe + era * 400 + if m <= 2 { 1 } else { 0 }, m, d)
+}
+
+/// Copies `file` into `dir` with a timestamp and keeps only the newest `keep` copies.
+pub fn rotate_backup(file: &Path, dir: &Path, keep: usize) -> Result<(), VaultError> {
+    if !file.exists() || keep == 0 {
+        return Ok(());
+    }
+    fs::create_dir_all(dir)?;
+    let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("vault");
+    fs::copy(file, dir.join(format!("{stem}-{}.vault", stamp())))?;
+    let prefix = format!("{stem}-");
+    // Only our own "<stem>-YYYYMMDD-..." copies: another vault whose name merely starts with
+    // the same stem (e.g. "personal-work" vs "personal") in a shared backup folder is untouched.
+    let mut list: Vec<PathBuf> = fs::read_dir(dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.extension().map(|x| x == "vault").unwrap_or(false)
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(|n| n.strip_prefix(&prefix))
+                    .map(|r| r.len() > 9 && r.as_bytes()[..8].iter().all(u8::is_ascii_digit) && r.as_bytes()[8] == b'-')
+                    .unwrap_or(false)
+        })
+        .collect();
+    list.sort();
+    while list.len() > keep {
+        let _ = fs::remove_file(list.remove(0));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const K: KdfParams = KdfParams::TEST;
+
+    fn new_vault(pw: &str, kf: Option<&[u8]>) -> NewVault {
+        create(pw, kf, K).unwrap()
+    }
+
+    #[test]
+    fn create_encode_open_roundtrip() {
+        let v = new_vault("correct horse", None);
+        let bytes = encode(&v.header, &v.dek, br#"{"entries":[]}"#).unwrap();
+        let (_, dek, pt) = open_with_password(&bytes, "correct horse", None).unwrap();
+        assert_eq!(*dek, *v.dek);
+        assert_eq!(pt.as_slice(), br#"{"entries":[]}"#);
+    }
+
+    #[test]
+    fn wrong_password_rejected() {
+        let v = new_vault("right", None);
+        let bytes = encode(&v.header, &v.dek, b"{}").unwrap();
+        assert!(matches!(open_with_password(&bytes, "wrong", None), Err(VaultError::WrongCredentials)));
+        assert!(matches!(open_with_password(&bytes, "", None), Err(VaultError::WrongCredentials)));
+    }
+
+    #[test]
+    fn plaintext_not_in_file() {
+        let v = new_vault("pw", None);
+        let bytes = encode(&v.header, &v.dek, b"SUPER-SECRET-MARKER-12345").unwrap();
+        assert!(!bytes.windows(25).any(|w| w == b"SUPER-SECRET-MARKER-12345"));
+    }
+
+    #[test]
+    fn keyfile_required_when_set() {
+        let v = new_vault("pw", Some(b"keyfile-bytes"));
+        let bytes = encode(&v.header, &v.dek, b"{}").unwrap();
+        assert!(open_with_password(&bytes, "pw", Some(b"keyfile-bytes")).is_ok());
+        assert!(matches!(open_with_password(&bytes, "pw", None), Err(VaultError::WrongCredentials)));
+        assert!(matches!(open_with_password(&bytes, "pw", Some(b"other")), Err(VaultError::WrongCredentials)));
+        assert!(matches!(open_with_password(&bytes, "bad", Some(b"keyfile-bytes")), Err(VaultError::WrongCredentials)));
+    }
+
+    #[test]
+    fn keyfile_ignored_when_not_set() {
+        let v = new_vault("pw", None);
+        let bytes = encode(&v.header, &v.dek, b"{}").unwrap();
+        assert!(open_with_password(&bytes, "pw", Some(b"anything")).is_ok());
+    }
+
+    #[test]
+    fn recovery_key_opens_and_wrong_key_fails() {
+        let v = new_vault("pw", Some(b"kf"));
+        let bytes = encode(&v.header, &v.dek, b"data").unwrap();
+        let messy = v.recovery_key.to_lowercase().replace('-', " ");
+        let (_, _, pt) = open_with_recovery(&bytes, &messy).unwrap();
+        assert_eq!(pt.as_slice(), b"data");
+        assert!(matches!(open_with_recovery(&bytes, "AAAA-BBBB"), Err(VaultError::WrongRecoveryKey)));
+    }
+
+    #[test]
+    fn tampered_payload_or_header_detected() {
+        let v = new_vault("pw", None);
+        let bytes = encode(&v.header, &v.dek, b"payload").unwrap();
+        let mut a = bytes.clone();
+        let last = a.len() - 1;
+        a[last] ^= 0x01;
+        assert!(matches!(open_with_password(&a, "pw", None), Err(VaultError::Corrupt)));
+        // flip keyfile flag inside header JSON: must not be accepted silently
+        let s = String::from_utf8_lossy(&bytes).replace("\"keyfile\":false", "\"keyfile\":true ");
+        let b = s.into_bytes();
+        assert!(open_with_password(&b, "pw", Some(b"x")).is_err());
+    }
+
+    #[test]
+    fn garbage_and_truncated_files_rejected() {
+        assert!(matches!(read_header(b"hello"), Err(VaultError::NotAVault)));
+        assert!(matches!(read_header(b"NOTVAULT00000000000000000"), Err(VaultError::NotAVault)));
+        let v = new_vault("pw", None);
+        let bytes = encode(&v.header, &v.dek, b"payload").unwrap();
+        assert!(open_with_password(&bytes[..bytes.len() / 2], "pw", None).is_err());
+        let mut huge = bytes.clone();
+        huge[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(read_header(&huge).is_err());
+    }
+
+    #[test]
+    fn change_password_keeps_data_and_recovery() {
+        let v = new_vault("old", None);
+        let h2 = rewrap_password(&v.header, &v.dek, "new", Some(b"kf2")).unwrap();
+        let bytes = encode(&h2, &v.dek, b"keep me").unwrap();
+        assert!(open_with_password(&bytes, "old", None).is_err());
+        assert!(open_with_password(&bytes, "new", None).is_err());
+        assert_eq!(open_with_password(&bytes, "new", Some(b"kf2")).unwrap().2.as_slice(), b"keep me");
+        assert!(open_with_recovery(&bytes, &v.recovery_key).is_ok());
+    }
+
+    #[test]
+    fn regenerated_recovery_invalidates_old() {
+        let v = new_vault("pw", None);
+        let (h2, newk) = rewrap_recovery(&v.header, &v.dek).unwrap();
+        let bytes = encode(&h2, &v.dek, b"x").unwrap();
+        assert!(open_with_recovery(&bytes, &v.recovery_key).is_err());
+        assert!(open_with_recovery(&bytes, &newk).is_ok());
+        assert!(open_with_password(&bytes, "pw", None).is_ok());
+    }
+
+    #[test]
+    fn atomic_write_and_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("personal.vault");
+        let v = new_vault("pw", None);
+        write_atomic(&p, &v.header, &v.dek, b"one").unwrap();
+        write_atomic(&p, &v.header, &v.dek, b"two").unwrap();
+        let bytes = fs::read(&p).unwrap();
+        assert_eq!(open_with_password(&bytes, "pw", None).unwrap().2.as_slice(), b"two");
+        let leftovers: Vec<_> = fs::read_dir(dir.path()).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().contains(".tmp-")).collect();
+        assert!(leftovers.is_empty());
+    }
+
+    #[test]
+    fn backups_rotate_and_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("personal.vault");
+        fs::write(&p, b"v").unwrap();
+        let bdir = backup_dir(&p);
+        for _ in 0..7 {
+            rotate_backup(&p, &bdir, 3).unwrap();
+        }
+        assert_eq!(fs::read_dir(&bdir).unwrap().count(), 3);
+        assert!(bdir.ends_with("personal-backups"));
+    }
+
+    /// Full production settings (64 MiB Argon2id): a real create + unlock round trip,
+    /// and a check that one unlock stays fast enough to feel instant-ish.
+    #[test]
+    fn production_params_roundtrip_and_speed() {
+        let v = create("real master password", None, KdfParams::DEFAULT).unwrap();
+        let bytes = encode(&v.header, &v.dek, b"{\"entries\":[]}").unwrap();
+        let t = std::time::Instant::now();
+        assert!(open_with_password(&bytes, "real master password", None).is_ok());
+        let ms = t.elapsed().as_millis();
+        eprintln!("unlock with production Argon2id params took {ms} ms");
+        assert!(ms < 5000, "unlock too slow: {ms} ms");
+        assert!(open_with_password(&bytes, "wrong", None).is_err());
+    }
+
+    #[test]
+    fn empty_and_unicode_passwords_roundtrip() {
+        for pw in ["", "pässwörd-日本語-🔐", "\u{0000}nul", " leading and trailing "] {
+            let v = new_vault(pw, None);
+            let bytes = encode(&v.header, &v.dek, b"x").unwrap();
+            assert!(open_with_password(&bytes, pw, None).is_ok(), "pw {pw:?}");
+            assert!(open_with_password(&bytes, &format!("{pw}x"), None).is_err());
+        }
+        // NFC vs NFD forms are different byte strings: not silently equal
+        let v = new_vault("caf\u{e9}", None);
+        let bytes = encode(&v.header, &v.dek, b"x").unwrap();
+        assert!(open_with_password(&bytes, "cafe\u{301}", None).is_err());
+    }
+
+    #[test]
+    fn empty_keyfile_differs_from_no_keyfile() {
+        let v = new_vault("pw", Some(b""));
+        let bytes = encode(&v.header, &v.dek, b"x").unwrap();
+        assert!(open_with_password(&bytes, "pw", Some(b"")).is_ok());
+        assert!(open_with_password(&bytes, "pw", None).is_err());
+    }
+
+    #[test]
+    fn every_truncation_rejected_without_panic() {
+        let v = new_vault("pw", None);
+        let bytes = encode(&v.header, &v.dek, b"payload").unwrap();
+        for n in 0..bytes.len() {
+            assert!(open_with_password(&bytes[..n], "pw", None).is_err(), "len {n}");
+            assert!(decrypt_with_dek(&bytes[..n], &v.dek).is_err());
+        }
+        // trailing junk also breaks the tag
+        let mut extra = bytes.clone();
+        extra.push(0);
+        assert!(decrypt_with_dek(&extra, &v.dek).is_err());
+    }
+
+    #[test]
+    fn header_length_edge_cases() {
+        let v = new_vault("pw", None);
+        let bytes = encode(&v.header, &v.dek, b"payload").unwrap();
+        for len in [0u32, 1, u32::MAX, u32::MAX - 11, (bytes.len() - 12) as u32] {
+            let mut b = bytes.clone();
+            b[8..12].copy_from_slice(&len.to_le_bytes());
+            assert!(read_header(&b).is_err(), "len {len}");
+        }
+        assert!(matches!(read_header(b"LVAULT01"), Err(VaultError::NotAVault)));
+        assert!(matches!(read_header(b""), Err(VaultError::NotAVault)));
+        assert!(matches!(read_header(b"LVAULT02\0\0\0\0"), Err(VaultError::NotAVault)));
+    }
+
+    fn with_header(h: &Header, dek: &[u8; 32]) -> Vec<u8> {
+        encode(h, dek, b"x").unwrap()
+    }
+
+    #[test]
+    fn hostile_kdf_params_rejected_before_argon() {
+        let v = new_vault("pw", None);
+        for kdf in [
+            KdfParams { m: u32::MAX, t: 3, p: 4 },
+            KdfParams { m: 65536, t: u32::MAX, p: 4 },
+            KdfParams { m: 65536, t: 3, p: 0 },
+            KdfParams { m: 0, t: 0, p: 0 },
+        ] {
+            let mut h = v.header.clone();
+            h.kdf = kdf;
+            let b = with_header(&h, &v.dek);
+            assert!(matches!(open_with_password(&b, "pw", None), Err(VaultError::Corrupt)));
+        }
+    }
+
+    #[test]
+    fn malformed_slots_fail_cleanly() {
+        let v = new_vault("pw", None);
+        let mut h = v.header.clone();
+        h.slots.clear();
+        assert!(matches!(open_with_password(&with_header(&h, &v.dek), "pw", None), Err(VaultError::Corrupt)));
+        assert!(matches!(open_with_recovery(&with_header(&h, &v.dek), &v.recovery_key), Err(VaultError::WrongRecoveryKey)));
+        let mut h = v.header.clone();
+        for s in h.slots.iter_mut() {
+            s.salt = "!!not base64!!".into();
+            s.nonce = "AAAA".into();
+        }
+        assert!(open_with_password(&with_header(&h, &v.dek), "pw", None).is_err());
+        // a slot moved to the other kind is rejected via the slot AAD
+        let mut h = v.header.clone();
+        for s in h.slots.iter_mut() {
+            s.kind = if s.kind == SLOT_PASSWORD { SLOT_RECOVERY.into() } else { SLOT_PASSWORD.into() };
+        }
+        assert!(open_with_password(&with_header(&h, &v.dek), "pw", None).is_err());
+    }
+
+    #[test]
+    fn wrong_format_and_non_json_header_rejected() {
+        let v = new_vault("pw", None);
+        let mut h = v.header.clone();
+        h.format = 2;
+        assert!(matches!(read_header(&with_header(&h, &v.dek)), Err(VaultError::Corrupt)));
+        let mut b = Vec::from(&MAGIC[..]);
+        b.extend_from_slice(&4u32.to_le_bytes());
+        b.extend_from_slice(b"\xff\xfe{}");
+        b.extend_from_slice(&[0u8; 40]);
+        assert!(matches!(read_header(&b), Err(VaultError::Corrupt)));
+    }
+
+    #[test]
+    fn decrypt_with_wrong_dek_is_corrupt() {
+        let v = new_vault("pw", None);
+        let b = encode(&v.header, &v.dek, b"x").unwrap();
+        assert!(matches!(decrypt_with_dek(&b, &[7u8; 32]), Err(VaultError::Corrupt)));
+    }
+
+    #[test]
+    fn large_payload_roundtrip() {
+        let v = new_vault("pw", None);
+        let big = vec![b'a'; 8 * 1024 * 1024];
+        let b = encode(&v.header, &v.dek, &big).unwrap();
+        assert_eq!(decrypt_with_dek(&b, &v.dek).unwrap().1.len(), big.len());
+    }
+
+    #[test]
+    fn atomic_write_path_with_spaces_unicode_and_missing_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("my vaults").join("ünïcødé dir").join("my vault.vault");
+        let v = new_vault("pw", None);
+        write_atomic(&p, &v.header, &v.dek, b"one").unwrap();
+        assert_eq!(open_with_password(&fs::read(&p).unwrap(), "pw", None).unwrap().2.as_slice(), b"one");
+        rotate_backup(&p, &backup_dir(&p), 2).unwrap();
+        assert!(backup_dir(&p).ends_with("my vault-backups"));
+        assert_eq!(fs::read_dir(backup_dir(&p)).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn atomic_write_failure_keeps_old_file_and_no_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("v.vault");
+        let v = new_vault("pw", None);
+        write_atomic(&p, &v.header, &v.dek, b"old").unwrap();
+        // destination is a directory: rename must fail
+        let d = dir.path().join("isdir.vault");
+        fs::create_dir(&d).unwrap();
+        fs::write(d.join("f"), b"x").unwrap();
+        assert!(write_atomic(&d, &v.header, &v.dek, b"new").is_err());
+        let leftovers = fs::read_dir(dir.path()).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().contains(".tmp-")).count();
+        assert_eq!(leftovers, 0);
+        assert_eq!(open_with_password(&fs::read(&p).unwrap(), "pw", None).unwrap().2.as_slice(), b"old");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn atomic_write_read_only_target_errors_and_keeps_old() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("ro.vault");
+        let v = new_vault("pw", None);
+        write_atomic(&p, &v.header, &v.dek, b"old").unwrap();
+        let mut perm = fs::metadata(&p).unwrap().permissions();
+        perm.set_readonly(true);
+        fs::set_permissions(&p, perm.clone()).unwrap();
+        let r = write_atomic(&p, &v.header, &v.dek, b"new");
+        #[allow(clippy::permissions_set_readonly_false)]
+        perm.set_readonly(false);
+        fs::set_permissions(&p, perm).unwrap();
+        assert!(r.is_err());
+        assert_eq!(open_with_password(&fs::read(&p).unwrap(), "pw", None).unwrap().2.as_slice(), b"old");
+    }
+
+    #[test]
+    fn rotate_backup_missing_file_and_zero_keep_are_noops() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("none.vault");
+        rotate_backup(&p, &backup_dir(&p), 5).unwrap();
+        assert!(!backup_dir(&p).exists());
+        fs::write(&p, b"v").unwrap();
+        rotate_backup(&p, &backup_dir(&p), 0).unwrap();
+        assert!(!backup_dir(&p).exists());
+    }
+
+    #[test]
+    fn rotate_backup_does_not_delete_other_vaults_in_shared_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = dir.path().join("usb");
+        let a = dir.path().join("personal.vault");
+        let b = dir.path().join("personal-work.vault");
+        fs::write(&a, b"a").unwrap();
+        fs::write(&b, b"b").unwrap();
+        for _ in 0..3 {
+            rotate_backup(&b, &shared, 3).unwrap();
+        }
+        for _ in 0..4 {
+            rotate_backup(&a, &shared, 1).unwrap();
+        }
+        let names: Vec<String> = fs::read_dir(&shared).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into()).collect();
+        assert_eq!(names.iter().filter(|n| n.starts_with("personal-work-")).count(), 3);
+        assert_eq!(names.len(), 4);
+    }
+
+    #[test]
+    fn civil_date_known_values() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(20797), (2026, 12, 10));
+    }
+}

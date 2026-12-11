@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Vault — design concepts</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:system-ui,sans-serif;background:#111;color:#eee;padding:40px}
+h1{font-weight:500;font-size:22px;margin-bottom:6px}p{color:#888;margin-bottom:30px}
+.g{display:grid;grid-template-columns:repeat(auto-fill,minmax(560px,1fr));gap:30px}
+a{color:inherit;text-decoration:none}
+.fr{width:100%;aspect-ratio:16/10;overflow:hidden;border-radius:10px;position:relative;background:#222}
+.fr iframe{width:1440px;height:900px;border:0;transform-origin:0 0;position:absolute;pointer-events:none}
+.cap{display:flex;justify-content:space-between;margin-top:10px}.cap span{color:#888}
+</style></head><body>
+<h1>Seven directions</h1><p>Click any to open it full size. Each one is clickable inside.</p>
+<div class="g" id="g"></div>
+<script>
+const L=[
+ ['03-instrument.html','03 · Instrument','Hardware / Braun-style panel'],
+ ['04-calm.html','04 · Calm','Things-style focused list'],
+ ['05-wallet.html','05 · Wallet','Physical cards for each account'],
+ ['06-graphite.html','06 · Graphite','Dense pro tool, dark'],
+ ['../index.html?t=noir&open=1&embed=1','A · Noir','Warm black, brass, serif'],
+ ['../index.html?t=paper&open=1&embed=1','B · Paper','Off-white, editorial, vermilion'],
+ ['../index.html?t=aurora&open=1&embed=1','C · Aurora','Dark glass, soft colour glow'],
+];
+g.innerHTML=L.map(([f,n,d])=>`<a href="${f.replace('&embed=1','')}"><div class="fr"><iframe src="${f}" scrolling="no"></iframe></div><div class="cap"><b>${n}</b><span>${d}</span></div></a>`).join('');
+const fit=()=>document.querySelectorAll('.fr').forEach(d=>d.querySelector('iframe').style.transform=`scale(${d.clientWidth/1440})`);addEventListener('resize',fit);fit();
+</script></body></html>

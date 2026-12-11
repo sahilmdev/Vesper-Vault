@@ -1,0 +1,18 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "mockups",
+      "runtimeExecutable": "node",
+      "runtimeArgs": ["mockups/serve.js"],
+      "port": 5178
+    },
+    {
+      "name": "vault-ui",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": ["--prefix", "app", "run", "dev"],
+      "port": 1420,
+      "url": "http://127.0.0.1:1420"
+    }
+  ]
+}

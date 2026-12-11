@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>06 Graphite</title>
+<link href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:"Inter Tight",sans-serif;background:#161618;color:#d8d8dc;font-size:13px;height:100vh;display:flex;flex-direction:column;overflow:hidden}
+.bar{height:44px;display:grid;grid-template-columns:1fr 440px 1fr;align-items:center;padding:0 12px;border-bottom:1px solid #26262a}
+.bar .l{display:flex;align-items:center;gap:8px;color:#8b8b93}
+.bar .l b{color:#ececef;font-weight:500}
+.cmd{height:28px;border-radius:6px;background:#1f1f22;border:1px solid #2c2c31;display:flex;align-items:center;padding:0 10px;color:#6f6f78;gap:8px}
+.bar .rr{display:flex;justify-content:flex-end;gap:8px;align-items:center}
+.btn{height:26px;padding:0 10px;border-radius:6px;background:#ececef;color:#161618;display:flex;align-items:center;font-weight:500;font-size:12px}
+.ghost{color:#8b8b93;font-size:12px}
+.main{flex:1;display:grid;grid-template-columns:210px 360px 1fr;min-height:0}
+.nav{padding:10px 8px;border-right:1px solid #26262a;overflow:auto}
+.nav h6{font-size:11px;color:#5f5f67;font-weight:500;padding:14px 8px 4px}
+.nv{display:flex;align-items:center;gap:9px;height:28px;padding:0 8px;border-radius:5px;color:#a3a3ab;cursor:pointer}
+.nv:hover{background:#1f1f22}
+.nv.on{background:#232327;color:#ececef}
+.nv .c{margin-left:auto;font-size:11.5px;color:#5f5f67}
+.nv svg{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:1.5;opacity:.8}
+.nv.k{padding-left:31px}
+.list{border-right:1px solid #26262a;overflow:auto}
+.lh{display:flex;justify-content:space-between;padding:12px 16px;font-size:12px;color:#6f6f78;border-bottom:1px solid #26262a}
+.it{display:grid;grid-template-columns:1fr auto;gap:2px 10px;padding:11px 16px;border-bottom:1px solid #1e1e21;cursor:pointer}
+.it:hover{background:#1b1b1e}
+.it.on{background:#202024;box-shadow:inset 2px 0 0 #7c8cff}
+.it b{font-weight:500;color:#ececef}
+.it small{color:#6f6f78;font-size:12px}
+.it time{color:#5f5f67;font-size:11.5px}
+.wk{font-size:10.5px;color:#f59e7a;border:1px solid #5a3426;border-radius:4px;padding:0 5px;justify-self:end}
+.ins{overflow:auto}
+.ih{padding:22px 28px 0}
+.ih .p{font-size:12px;color:#6f6f78}
+.ih h1{font-size:22px;font-weight:600;color:#f3f3f5;letter-spacing:-.02em;margin-top:4px}
+.tabsx{display:flex;gap:18px;margin-top:18px;border-bottom:1px solid #26262a;padding:0 28px}
+.tabsx span{padding:9px 0;color:#6f6f78;font-size:12.5px}
+.tabsx span.on{color:#ececef;box-shadow:inset 0 -1px 0 #ececef}
+.body{padding:18px 28px}
+.f{display:grid;grid-template-columns:130px 1fr auto;align-items:center;min-height:36px;gap:10px}
+.f label{color:#6f6f78}
+.f .v{color:#e3e3e7}
+.mono{font-family:"JetBrains Mono";font-size:12.5px}
+.d{color:#8fb2ff}.y{color:#f59e7a}
+.kb{font-size:11px;color:#6f6f78;border:1px solid #2c2c31;border-radius:4px;padding:2px 7px;cursor:pointer}
+.kb:hover{color:#ececef;border-color:#44444b}
+.sep{height:1px;background:#26262a;margin:12px 0}
+.meter{display:inline-flex;gap:2px;margin-right:8px}.meter i{width:14px;height:3px;background:#2c2c31}.meter i.on{background:#4ade80}
+.note{color:#a3a3ab;line-height:1.6}
+.act{display:flex;gap:10px;margin-top:12px;font-size:12px;color:#6f6f78}
+.act div{display:flex;gap:10px;align-items:center}
+.ln{display:flex;gap:10px;color:#6f6f78;font-size:12px;padding:6px 0}
+.ln i{width:6px;height:6px;border-radius:50%;background:#44444b;margin-top:5px;flex:none}
+</style></head><body>
+<div class="bar"><div class="l"><b>Vault</b><span>/</span><span id="crumb"></span></div><div class="cmd">⌕ <span>Search entries, folders, fields…</span></div><div class="rr"><span class="ghost">Locks in 29m</span><span class="btn">New entry</span></div></div>
+<div class="main"><div class="nav" id="nav"></div><div class="list" id="list"></div><div class="ins" id="ins"></div></div>
+<script src="data.js"></script>
+<script>
+const V=VAULT;let cur='banks',sel=5;
+const fi='<svg viewBox="0 0 16 16"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.5 1.5h4.5A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5z"/></svg>';
+const vi={all:'<svg viewBox="0 0 16 16"><path d="M3 4h10M3 8h10M3 12h10"/></svg>',fav:'<svg viewBox="0 0 16 16"><path d="M8 2.5l1.7 3.5 3.8.5-2.8 2.7.7 3.8L8 11.2 4.6 13l.7-3.8L2.5 6.5l3.8-.5z"/></svg>',weak:'<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.5"/><path d="M8 5v3.5M8 10.5v.5"/></svg>'};
+function nav(){let h='';[['all','All entries',11],['fav','Favourites',3],['weak','Weak or reused',3]].forEach(([i,n,c])=>h+=`<div class="nv ${cur==i?'on':''}" onclick="go('${i}')">${vi[i]}${n}<span class="c">${c}</span></div>`);h+='<h6>Folders</h6>';
+for(const f of V.folders){h+=`<div class="nv ${cur==f.id?'on':''}" onclick="go('${f.id}')">${fi}${f.name}<span class="c">${V.entries.filter(e=>e.path.startsWith(f.name)).length}</span></div>`;for(const k of f.kids||[])h+=`<div class="nv k ${cur==k.id?'on':''}" onclick="go('${k.id}')">${k.name}<span class="c">${V.entries.filter(e=>e.f==k.id).length}</span></div>`}
+h+='<h6>Vault</h6><div class="nv">Trash</div><div class="nv">Settings</div>';document.getElementById('nav').innerHTML=h}
+function go(i){cur=i;nav();list()}
+function list(){const l=cur=='all'?V.entries:cur=='fav'?V.entries.filter(e=>e.fav):cur=='weak'?V.entries.filter(e=>e.str<2):V.entries.filter(e=>e.f==cur||e.path.toLowerCase().startsWith(cur));
+document.getElementById('list').innerHTML=`<div class="lh"><span>${l.length} entries</span><span>Sort: Recently changed</span></div>`+l.map(e=>`<div class="it ${e.id==sel?'on':''}" onclick="sel=${e.id};list();ins()"><b>${e.t}</b><time>${e.mod}</time><small>${e.s}</small>${e.str<2?'<span class="wk">weak</span>':'<span></span>'}</div>`).join('')}
+function ins(){const e=V.entries.find(x=>x.id==sel);document.getElementById('crumb').textContent=e.path;
+document.getElementById('ins').innerHTML=`<div class="ih"><div class="p">${e.path} · ${e.type}</div><h1>${e.t}</h1></div><div class="tabsx"><span class="on">Details</span><span>History · 4</span><span>Attachments</span></div><div class="body">
+${e.fields.slice(0,1).map(f).join('')}<div class="f"><label>Password</label><div class="v mono">${colorPw(e.pw)}</div><div style="display:flex;gap:4px"><span class="kb">Hide</span><span class="kb">Generate</span><span class="kb">Copy</span></div></div>
+<div class="f"><label></label><div style="color:#6f6f78;font-size:12px"><span class="meter">${[1,2,3,4].map(n=>`<i class="${n<=e.str?'on':''}" style="${e.str<2&&n<=e.str?'background:#f59e7a':''}"></i>`).join('')}</span>${STR[e.str]} · ${e.pw.length} chars</div><span></span></div>
+${e.fields.slice(1).map(f).join('')}
+${e.note?`<div class="sep"></div><div class="note">${e.note}</div>`:''}<div class="sep"></div>
+<div class="ln"><i></i>Password changed · ${e.mod}</div><div class="ln"><i></i>Website field added · 2 months ago</div><div class="ln"><i></i>Created · 12 Mar 2025</div></div>`}
+const f=([k,v])=>`<div class="f"><label>${k}</label><div class="v ${/\d{4}/.test(v)?'mono':''}">${v}</div><span class="kb">Copy</span></div>`;
+nav();list();ins();
+</script></body></html>

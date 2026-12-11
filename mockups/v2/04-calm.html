@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>04 Calm</title>
+<link href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;500;600;700&family=Geist+Mono:wght@400&display=swap" rel="stylesheet">
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:"Hanken Grotesk",sans-serif;background:#fff;color:#22252a;font-size:14px;height:100vh;display:grid;grid-template-columns:240px 1fr;overflow:hidden}
+.side{background:#f5f6f8;padding:44px 14px 20px;overflow:auto;border-right:1px solid #eceef1}
+.nv{display:flex;align-items:center;gap:11px;padding:7px 10px;border-radius:7px;cursor:pointer;color:#3a3f47;font-weight:500}
+.nv:hover{background:#eaecef}
+.nv.on{background:#e1e5eb;color:#111}
+.nv svg{width:17px;height:17px;stroke-width:1.7;fill:none;flex:none}
+.nv .c{margin-left:auto;color:#9aa1ab;font-size:12.5px;font-weight:400}
+.gap{height:18px}
+.nv.k{padding-left:38px;font-weight:400}
+main{overflow:auto}
+.inner{max-width:720px;margin:0 auto;padding:56px 40px 120px}
+.h{display:flex;align-items:center;gap:14px}
+.h svg{width:28px;height:28px;stroke:#3b82f6;stroke-width:1.8;fill:none}
+.h h1{font-size:28px;font-weight:700;letter-spacing:-.02em}
+.sub{color:#8a919c;margin:8px 0 30px 42px;font-size:14px}
+.sec{font-weight:700;font-size:14px;color:#3b82f6;margin:30px 0 4px;padding-bottom:6px;border-bottom:1px solid #eceef1}
+.row{display:flex;align-items:center;gap:14px;padding:10px 12px;border-radius:8px;cursor:pointer;margin:0 -12px}
+.row:hover{background:#f6f7f9}
+.row .t{font-weight:500}
+.row .s{color:#9aa1ab;margin-left:2px}
+.row .tag{margin-left:auto;font-size:12px;color:#c2410c;background:#fff1e9;padding:2px 8px;border-radius:5px}
+.dotk{width:18px;height:18px;border-radius:5px;border:1.6px solid #c9ced6;flex:none}
+.open{margin:6px -24px 14px;padding:22px 24px 18px;border-radius:12px;background:#fff;box-shadow:0 0 0 1px #e8eaee,0 14px 34px -14px rgba(30,40,60,.22)}
+.open .t{font-size:19px;font-weight:600;letter-spacing:-.01em}
+.open .s{color:#9aa1ab;margin-top:2px}
+.fl{display:grid;grid-template-columns:150px 1fr auto;padding:10px 0;align-items:center;border-top:1px solid #f1f2f4}
+.fl:first-of-type{margin-top:18px}
+.fl label{color:#8a919c;font-size:13.5px}
+.mono{font-family:"Geist Mono";font-size:13.5px}
+.d{color:#3b82f6}.y{color:#e0632a}
+.cp{color:#3b82f6;font-size:13px;font-weight:500;opacity:0;cursor:pointer}
+.fl:hover .cp{opacity:1}
+.foot{display:flex;gap:8px;margin-top:16px;align-items:center}
+.pill{font-size:12.5px;padding:5px 11px;border-radius:6px;background:#f1f3f6;color:#4b525c;font-weight:500}
+.note{color:#4b525c;line-height:1.6;margin-top:14px;font-size:14px}
+.str{display:inline-flex;gap:3px;margin-right:8px;vertical-align:middle}
+.str i{width:16px;height:4px;border-radius:2px;background:#e4e7eb}.str i.f{background:#22a06b}
+.add{position:fixed;bottom:28px;right:32px;width:46px;height:46px;border-radius:50%;background:#3b82f6;color:#fff;display:grid;place-items:center;font-size:24px;font-weight:300;box-shadow:0 8px 20px -6px rgba(59,130,246,.6)}
+.search{display:flex;align-items:center;gap:8px;padding:7px 10px;border-radius:7px;background:#eaecef;color:#9aa1ab;margin-bottom:16px}
+</style></head><body>
+<aside class="side" id="side"></aside>
+<main><div class="inner" id="main"></div></main>
+<div class="add">+</div>
+<script src="data.js"></script>
+<script>
+const V=VAULT;let open=5,cur='banks';
+const ic={all:'<svg viewBox="0 0 24 24" stroke="#64748b"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M4 10h16"/></svg>',fav:'<svg viewBox="0 0 24 24" stroke="#eab308"><path d="M12 3l2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1-4.4-4.3 6.1-.9z"/></svg>',weak:'<svg viewBox="0 0 24 24" stroke="#e0632a"><path d="M12 3l9 16H3z"/><path d="M12 10v4M12 17v.5"/></svg>',fold:'<svg viewBox="0 0 24 24" stroke="#3b82f6"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',trash:'<svg viewBox="0 0 24 24" stroke="#94a3b8"><path d="M4 7h16M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>'};
+function side(){let h='<div class="search">⌕ Quick find</div>'+[['all','All items',11],['fav','Favourites',3],['weak','Needs attention',3]].map(([i,n,c])=>`<div class="nv ${cur==i?'on':''}" onclick="go('${i}')">${ic[i]}${n}<span class="c">${c}</span></div>`).join('')+'<div class="gap"></div>';
+for(const f of V.folders){h+=`<div class="nv ${cur==f.id?'on':''}" onclick="go('${f.id}')">${ic.fold}${f.name}</div>`;for(const k of f.kids||[])h+=`<div class="nv k ${cur==k.id?'on':''}" onclick="go('${k.id}')">${k.name}</div>`}
+h+=`<div class="gap"></div><div class="nv">${ic.trash}Trash</div>`;document.getElementById('side').innerHTML=h}
+function go(i){cur=i;side();main()}
+function main(){const F=V.folders.find(f=>f.id==cur)||V.folders.flatMap(f=>f.kids||[]).find(k=>k.id==cur);
+const l=cur=='all'?V.entries:cur=='fav'?V.entries.filter(e=>e.fav):cur=='weak'?V.entries.filter(e=>e.str<2):V.entries.filter(e=>e.f==cur||e.path.toLowerCase().startsWith(cur));
+const groups={};l.forEach(e=>{const g=e.path.split(' / ')[1]||'';(groups[g]=groups[g]||[]).push(e)});
+let h=`<div class="h">${ic.fold}<h1>${F?F.name:{all:'All items',fav:'Favourites',weak:'Needs attention'}[cur]}</h1></div><div class="sub">${l.length} items · everything stays on this laptop</div>`;
+for(const[g,es]of Object.entries(groups)){if(g)h+=`<div class="sec">${g}</div>`;h+=es.map(row).join('')}
+document.getElementById('main').innerHTML=h}
+function row(e){if(e.id!=open)return `<div class="row" onclick="open=${e.id};main()"><span class="dotk"></span><span class="t">${e.t}</span><span class="s">${e.s}</span>${e.str<2?'<span class="tag">Weak</span>':''}</div>`;
+return `<div class="open"><div class="t">${e.t}</div><div class="s">${e.type}</div>
+${e.fields.slice(0,1).map(f).join('')}<div class="fl"><label>Password</label><div class="mono">${colorPw(e.pw)}</div><span class="cp">Copy</span></div>${e.fields.slice(1).map(f).join('')}
+<div class="fl"><label>Strength</label><div><span class="str">${[1,2,3,4].map(n=>`<i class="${n<=e.str?'f':''}"></i>`).join('')}</span>${STR[e.str]}</div><span></span></div>
+${e.note?`<div class="note">${e.note}</div>`:''}<div class="foot"><span class="pill">Edit</span><span class="pill">Generate new</span><span class="pill">History</span><span style="margin-left:auto;color:#9aa1ab;font-size:12.5px">Changed ${e.mod}</span></div></div>`}
+const f=([k,v])=>`<div class="fl"><label>${k}</label><div class="${/\d{4}/.test(v)?'mono':''}">${v}</div><span class="cp">Copy</span></div>`;
+side();main();
+</script></body></html>

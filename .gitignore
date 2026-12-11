@@ -1,0 +1,39 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+dist-ssr/
+app/src-tauri/target/
+app/src-tauri/gen/schemas/
+*.tsbuildinfo
+
+# Vaults, backups and keyfiles: never commit real secrets
+*.vault
+*.vault.bak
+*-backups/
+*.key
+*.keyfile
+security.json
+
+# Logs and temp files
+*.log
+npm-debug.log*
+*.tmp
+*.bak
+*.orig
+
+# Environment files
+.env
+.env.*
+
+# Editor / OS
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Claude Code local settings
+.claude/settings.local.json
