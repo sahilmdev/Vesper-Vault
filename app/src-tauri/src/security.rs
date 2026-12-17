@@ -3,6 +3,7 @@
 //! behaves like a fresh start: quick unlock is gone and the master password is required.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -16,6 +17,16 @@ pub struct Lockout {
     pub locked_until: Option<u64>,
     /// wrong attempts since the last successful unlock (shown to the user after unlocking)
     pub failed_since_success: u32,
+    /// Which vault the failures were against (`target_key` -> count), so that opening one vault
+    /// does not hand out fresh guesses against another. Absent in files from older versions.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_target: BTreeMap<String, u32>,
+}
+
+/// Short id for a vault path (hashed, so security.json does not list vault locations).
+pub fn target_key(vault: &Path) -> String {
+    let p = vault.canonicalize().unwrap_or_else(|_| vault.to_path_buf());
+    mirror_name(&p)[..16].to_string()
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -34,6 +45,7 @@ impl Lockout {
             if now >= t {
                 self.locked_until = None;
                 self.failures = 0;
+                self.by_target.clear();
                 return true;
             }
         }
@@ -66,9 +78,37 @@ impl Lockout {
     }
 
     pub fn succeed(&mut self) {
-        self.failures = 0;
-        self.locked_until = None;
-        self.failed_since_success = 0;
+        *self = Lockout::default();
+    }
+
+    fn fail_for(&mut self, now: u64, target: &str) -> bool {
+        let n = self.by_target.entry(target.into()).or_default();
+        *n = n.saturating_add(1);
+        self.fail(now)
+    }
+
+    fn others(&self, target: &str) -> u32 {
+        self.by_target.iter().filter(|(k, _)| *k != target).fold(0, |a, (_, n)| a.saturating_add(*n))
+    }
+
+    /// Wrong attempts to report after opening `target`: everything not known to be against
+    /// another vault.
+    pub fn failed_for(&self, target: &str) -> u32 {
+        self.failed_since_success.saturating_sub(self.others(target))
+    }
+
+    /// Clears the failures against `target` (and unattributed ones); those against other vaults
+    /// keep counting.
+    fn succeed_for(&mut self, target: &str) {
+        let others = self.others(target).min(self.failures);
+        let mut by_target = std::mem::take(&mut self.by_target);
+        by_target.remove(target);
+        self.succeed();
+        if others > 0 {
+            self.failures = others;
+            self.failed_since_success = others;
+            self.by_target = by_target;
+        }
     }
 }
 
@@ -117,6 +157,10 @@ fn merge(a: &mut Lockout, b: &Lockout) {
     a.failures = a.failures.max(b.failures);
     a.failed_since_success = a.failed_since_success.max(b.failed_since_success);
     a.locked_until = a.locked_until.max(b.locked_until);
+    for (k, n) in &b.by_target {
+        let e = a.by_target.entry(k.clone()).or_default();
+        *e = (*e).max(*n);
+    }
 }
 
 impl Tracker {
@@ -162,9 +206,7 @@ impl Tracker {
         let disk = load(&self.dir);
         let reg = self.load_mirror();
         merge(&mut self.mem, &reg);
-        self.mem.failures = self.mem.failures.max(disk.failures);
-        self.mem.failed_since_success = self.mem.failed_since_success.max(disk.failed_since_success);
-        self.mem.locked_until = self.mem.locked_until.max(disk.locked_until);
+        merge(&mut self.mem, &disk);
         if let Some(t) = self.mem.locked_until {
             if t > now.saturating_add(LOCKOUT_SECS) {
                 self.mem.locked_until = Some(now.saturating_add(LOCKOUT_SECS));
@@ -192,10 +234,10 @@ impl Tracker {
         self.mem.clone()
     }
 
-    /// Records a wrong attempt. Returns true when this attempt triggered the lockout.
-    pub fn fail(&mut self, now: u64, inst: Instant) -> bool {
+    /// Records a wrong attempt against a vault. Returns true when it triggered the lockout.
+    pub fn fail_for(&mut self, now: u64, inst: Instant, target: &str) -> bool {
         self.sync(now, inst);
-        let locked = self.mem.fail(now);
+        let locked = self.mem.fail_for(now, target);
         if locked {
             self.mono_until = Some(inst + Duration::from_secs(LOCKOUT_SECS));
         }
@@ -203,10 +245,20 @@ impl Tracker {
         locked
     }
 
-    pub fn succeed(&mut self) {
-        self.mem.succeed();
+    pub fn succeed_for(&mut self, target: &str) {
+        self.mem.succeed_for(target);
         self.mono_until = None;
         self.persist();
+    }
+
+    #[cfg(test)]
+    pub fn fail(&mut self, now: u64, inst: Instant) -> bool {
+        self.fail_for(now, inst, "test")
+    }
+
+    #[cfg(test)]
+    pub fn succeed(&mut self) {
+        self.succeed_for("test");
     }
 }
 
@@ -263,7 +315,7 @@ mod tests {
 
     #[test]
     fn fail_saturates_and_never_overflows() {
-        let mut l = Lockout { failures: u32::MAX, locked_until: None, failed_since_success: u32::MAX };
+        let mut l = Lockout { failures: u32::MAX, failed_since_success: u32::MAX, ..Default::default() };
         assert!(l.fail(u64::MAX));
         assert_eq!(l.failures, u32::MAX);
         assert_eq!(l.locked_until, Some(u64::MAX));

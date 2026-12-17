@@ -1,6 +1,7 @@
-import type { Entry, Field, Folder, VaultData } from '../types';
+import type { Attachment, AuditEvent, Entry, Field, FieldKind, Folder, HistoryItem, VaultData } from '../types';
 import { strength } from './strength';
 import { uid } from './random';
+import { FIELD_KINDS } from './templates';
 
 export const DAY = 86400000;
 
@@ -46,21 +47,25 @@ export const primaryPassword = (e: Entry): Field | undefined =>
 const SUBTITLE_LABELS = /^(user(name)?|e-?mail|login|account( number)?|customer id|card number|network name|host|email)$/i;
 
 export function subtitle(e: Entry): string {
-  const f = e.fields.find(f => f.value && SUBTITLE_LABELS.test(f.label.trim())) ?? e.fields.find(f => f.value && (f.kind === 'email' || f.kind === 'text'));
+  const tail = (f: Field) => f.value.replace(/\s/g, '').slice(-4);
+  // never a password, and never a hidden value so short that its "ending" is the whole thing
+  const showable = (f: Field) => f.value && f.kind !== 'password' && f.kind !== 'link' && (f.kind !== 'hidden' || f.value.replace(/\s/g, '').length > 6);
+  const f = e.fields.find(f => showable(f) && SUBTITLE_LABELS.test(f.label.trim())) ?? e.fields.find(f => f.value && (f.kind === 'email' || f.kind === 'text'));
   if (!f) return e.type;
-  if (f.kind === 'hidden' || /number/i.test(f.label)) return `${f.label} ending ${f.value.replace(/\s/g, '').slice(-4)}`;
+  if (f.kind === 'hidden' || /number/i.test(f.label)) return `${f.label} ending ${tail(f)}`;
   return f.value;
 }
 
 export function matches(e: Entry, q: string, folders: Folder[], includeSecrets: boolean): boolean {
-  const s = q.trim().toLowerCase();
+  const s = q.normalize('NFC').trim().toLowerCase();
   if (!s) return true;
   const hay = [e.title, e.type, e.notes, ...e.tags, folderPath(folders, e.folderId)];
   for (const f of e.fields) {
     hay.push(f.label);
+    if (f.kind === 'link') continue; // the value is an internal id, not text
     if (includeSecrets || (f.kind !== 'password' && f.kind !== 'hidden')) hay.push(f.value);
   }
-  const text = hay.join('\n').toLowerCase();
+  const text = hay.join('\n').normalize('NFC').toLowerCase();
   return s.split(/\s+/).every(term => text.includes(term));
 }
 
@@ -127,11 +132,10 @@ export function formatBytes(n: number) {
 export function withHistory(prev: Entry, next: Entry): Entry {
   const changed = prev.title !== next.title || prev.notes !== next.notes || JSON.stringify(prev.fields) !== JSON.stringify(next.fields);
   if (!changed) return next;
-  const pwPrev = prev.fields.filter(f => f.kind === 'password').map(f => f.value).join('\u0000');
-  const pwNext = next.fields.filter(f => f.kind === 'password').map(f => f.value).join('\u0000');
+  const passwords = (e: Entry) => e.fields.filter(f => f.kind === 'password' && f.value).map(f => f.value).join('\u0000');
   return {
     ...next,
-    passwordChangedAt: pwPrev !== pwNext ? Date.now() : next.passwordChangedAt,
+    passwordChangedAt: passwords(prev) !== passwords(next) ? Date.now() : next.passwordChangedAt,
     history: [{ at: prev.updatedAt, title: prev.title, fields: prev.fields, notes: prev.notes }, ...prev.history].slice(0, 20),
   };
 }
@@ -140,27 +144,74 @@ export function addAudit(d: VaultData, type: string, detail?: string): VaultData
   return { ...d, audit: [{ at: Date.now(), type, detail }, ...(d.audit ?? [])].slice(0, 200) };
 }
 
+/** Any JSON value as text. String() alone throws on objects such as {"toString": 1}. */
+const str = (v: unknown, def = ''): string =>
+  v === undefined || v === null ? def : typeof v === 'object' ? JSON.stringify(v) : String(v);
+
+/** A timestamp that Date can represent, otherwise undefined. */
+const time = (v: unknown): number | undefined => (typeof v === 'number' && Math.abs(v) <= 8.64e15 ? v : undefined);
+
+/** Hands out ids, replacing missing ones and any already used in the same list. */
+function idMaker() {
+  const seen = new Set<string>();
+  return (v: unknown): string => {
+    let id = str(v);
+    if (!id || seen.has(id)) id = uid();
+    seen.add(id);
+    return id;
+  };
+}
+
+/** Folders whose parent is missing, or that sit in a loop, would be unreachable: move them to the top level. */
+function rootStrays(folders: Folder[]) {
+  const byId = new Map(folders.map(f => [f.id, f]));
+  const ok = new Set<string>();
+  for (const start of folders) {
+    const path = new Set<string>();
+    let f = start;
+    while (!ok.has(f.id)) {
+      path.add(f.id);
+      const parent = f.parentId === null ? undefined : byId.get(f.parentId);
+      if (!parent || path.has(parent.id)) { f.parentId = null; break; }
+      f = parent;
+    }
+    path.forEach(id => ok.add(id));
+  }
+}
+
 /** Repairs data loaded from disk/imports so the UI can rely on every property existing. */
 export function normalize(raw: any): VaultData {
   const d = raw && typeof raw === 'object' ? raw : {};
   const now = Date.now();
   const objs = (a: unknown): any[] => (Array.isArray(a) ? a.filter(x => x && typeof x === 'object') : []);
-  const id = (x: unknown) => (x === undefined || x === null || x === '' ? uid() : String(x));
+  const ref = (v: unknown) => str(v) || null;
+  const fieldsOf = (a: unknown): Field[] => {
+    const id = idMaker();
+    return objs(a).map(f => ({ id: id(f.id), label: str(f.label), value: str(f.value), kind: FIELD_KINDS.some(k => k.kind === f.kind) ? f.kind as FieldKind : 'text' }));
+  };
+  const folderId = idMaker(), entryId = idMaker();
+  const folders: Folder[] = objs(d.folders).map((f, i) => ({ id: folderId(f.id), name: str(f.name, 'Folder'), parentId: ref(f.parentId), color: typeof f.color === 'string' ? f.color : '#7d8590', order: Number.isFinite(f.order) ? f.order : i }));
+  rootStrays(folders);
+  const known = new Set(folders.map(f => f.id));
   return {
     version: 1,
-    createdAt: d.createdAt ?? now,
-    settings: d.settings ?? {},
-    audit: objs(d.audit),
-    folders: objs(d.folders).map((f: any, i: number) => ({ id: id(f.id), name: String(f.name ?? 'Folder'), parentId: f.parentId ?? null, color: f.color ?? '#7d8590', order: f.order ?? i })),
-    entries: objs(d.entries).map((e: any) => ({
-      id: id(e.id), folderId: e.folderId ?? null, title: String(e.title ?? ''), type: e.type ?? 'Login',
-      fields: objs(e.fields).map((f: any) => ({ id: id(f.id), label: String(f.label ?? ''), value: String(f.value ?? ''), kind: f.kind ?? 'text' })),
-      notes: String(e.notes ?? ''), tags: Array.isArray(e.tags) ? e.tags.map(String) : [], favorite: !!e.favorite,
-      attachments: objs(e.attachments).filter((a: any) => typeof a.data === 'string').map((a: any) => ({ ...a, id: id(a.id), name: String(a.name ?? 'file'), mime: String(a.mime ?? 'application/octet-stream'), size: Number(a.size) || 0 })),
-      history: objs(e.history).map((h: any) => ({ ...h, title: String(h.title ?? ''), notes: String(h.notes ?? ''), fields: objs(h.fields).map((f: any) => ({ id: id(f.id), label: String(f.label ?? ''), value: String(f.value ?? ''), kind: f.kind ?? 'text' })) })),
-      // only inline raster images: never remote URLs (tracking pixels) or SVG
-      icon: typeof e.icon === 'string' && /^data:image\/(png|jpe?g|webp|gif);base64,/i.test(e.icon) ? e.icon : undefined, createdAt: e.createdAt ?? now, updatedAt: e.updatedAt ?? now, lastUsedAt: e.lastUsedAt,
-      passwordChangedAt: e.passwordChangedAt, expiresAt: e.expiresAt, deletedAt: e.deletedAt,
-    })),
+    createdAt: time(d.createdAt) ?? now,
+    settings: d.settings && typeof d.settings === 'object' && !Array.isArray(d.settings) ? d.settings : {},
+    audit: objs(d.audit) as AuditEvent[],
+    folders,
+    entries: objs(d.entries).map((e): Entry => {
+      const attachmentId = idMaker();
+      const folder = ref(e.folderId);
+      return {
+        id: entryId(e.id), folderId: folder && known.has(folder) ? folder : null, title: str(e.title), type: str(e.type, 'Login'),
+        fields: fieldsOf(e.fields),
+        notes: str(e.notes), tags: Array.isArray(e.tags) ? e.tags.map((t: unknown) => str(t)) : [], favorite: !!e.favorite,
+        attachments: objs(e.attachments).filter(a => typeof a.data === 'string').map((a): Attachment => ({ ...a, id: attachmentId(a.id), name: str(a.name, 'file'), mime: str(a.mime, 'application/octet-stream'), size: Number.isFinite(a.size) ? a.size : 0 })),
+        history: objs(e.history).map((h): HistoryItem => ({ ...h, at: time(h.at) ?? 0, title: str(h.title), notes: str(h.notes), fields: fieldsOf(h.fields) })),
+        // only inline raster images: never remote URLs (tracking pixels) or SVG
+        icon: typeof e.icon === 'string' && /^data:image\/(png|jpe?g|webp|gif);base64,/i.test(e.icon) ? e.icon : undefined, createdAt: time(e.createdAt) ?? now, updatedAt: time(e.updatedAt) ?? now, lastUsedAt: time(e.lastUsedAt),
+        passwordChangedAt: time(e.passwordChangedAt), expiresAt: time(e.expiresAt), deletedAt: e.deletedAt ? time(e.deletedAt) ?? now : undefined,
+      };
+    }),
   };
 }

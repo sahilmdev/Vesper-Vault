@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { api, dialogs, parseError } from '../api';
-import { useStore } from '../store';
+import { flushLock, useStore } from '../store';
 import { Icon } from './Icon';
 import { PasswordInput, StrengthBars } from './common';
 
@@ -30,7 +30,7 @@ type Mode = 'password' | 'pin' | 'recovery' | 'vaults';
 
 export function LockScreen() {
   const { info, vaultPath, config, opened, refreshInfo, setConfig } = useStore();
-  const [mode, setMode] = useState<Mode>('password');
+  const [wanted, setMode] = useState<Mode>('password');
   const [password, setPassword] = useState('');
   const [show, setShow] = useState(false);
   const [keyfile, setKeyfile] = useState<string | null>(config.keyfiles[vaultPath] ?? null);
@@ -41,11 +41,17 @@ export function LockScreen() {
   const formRef = useRef<HTMLFormElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
-  const quickPin = !!info?.quickPin, quickHello = !!info?.quickHello;
+  // PIN / Hello reopen the vault that was just locked, so offer them only while that one is shown
+  const sameVault = info?.vaultPath === vaultPath;
+  const quickPin = sameVault && !!info?.quickPin, quickHello = sameVault && !!info?.quickHello;
+  const mode: Mode = wanted === 'pin' && !quickPin ? 'password' : wanted;
 
   useEffect(() => { setKeyfile(config.keyfiles[vaultPath] ?? null); api.vaultExists(vaultPath).then(setExists).catch(() => setExists(false)); }, [vaultPath]); // eslint-disable-line
   useEffect(() => { if (info?.lockout.locked) setLockedFor(info.lockout.secondsLeft); }, [info]);
   useEffect(() => { if (quickPin && mode === 'password') setMode('pin'); }, [quickPin]); // eslint-disable-line
+
+  // the field is disabled while checking, which drops its focus: give it back for the next try
+  useEffect(() => { if (!busy) inputRef.current?.focus(); }, [busy]);
 
   const shake = () => { const f = formRef.current; if (f) { f.classList.remove('shake'); void f.offsetWidth; f.classList.add('shake'); } };
 
@@ -62,6 +68,7 @@ export function LockScreen() {
     if (!password || busy) { if (!password) shake(); return; }
     setBusy(true); setMsg(null);
     try {
+      await flushLock();
       const r = await api.unlock(vaultPath, password, keyfile);
       if (config.rememberKeyfile) {
         const keyfiles = { ...config.keyfiles };
@@ -70,13 +77,13 @@ export function LockScreen() {
       }
       setPassword('');
       opened(r.data, r.path, r.failedSinceSuccess);
-    } catch (err) { handleError(err); setPassword(''); inputRef.current?.focus(); }
+    } catch (err) { handleError(err); setPassword(''); }
     finally { setBusy(false); }
   }
 
   async function hello() {
     setBusy(true); setMsg(null);
-    try { const r = await api.quickUnlockHello(); opened(r.data, r.path); }
+    try { await flushLock(); const r = await api.quickUnlockHello(); opened(r.data, r.path); }
     catch (err) { handleError(err); }
     finally { setBusy(false); }
   }
@@ -115,10 +122,10 @@ export function LockScreen() {
       ) : mode === 'pin' && quickPin ? (
         <PinEntry busy={busy} onSubmit={async pin => {
           setBusy(true); setMsg(null);
-          try { const r = await api.quickUnlockPin(pin); opened(r.data, r.path); }
+          try { await flushLock(); const r = await api.quickUnlockPin(pin); opened(r.data, r.path); }
           catch (err) { handleError(err); }
           finally { setBusy(false); }
-        }} formRef={formRef} />
+        }} formRef={formRef} inputRef={inputRef} />
       ) : (
         <form className="pw" ref={formRef} onSubmit={submit}>
           <input ref={inputRef} type={show ? 'text' : 'password'} placeholder="Master password" value={password} onChange={e => setPassword(e.target.value)} autoFocus spellCheck={false} autoComplete="off" disabled={busy} aria-label="Master password" />
@@ -143,19 +150,19 @@ export function LockScreen() {
       )}
 
       <div className="lock-foot">
-        <button onClick={() => setMode('vaults')}>Vault <b>{fileName(vaultPath)}</b> · switch</button>
-        <button onClick={() => setMode('recovery')}>Forgot password?</button>
+        <button disabled={busy} onClick={() => setMode('vaults')}>Vault <b>{fileName(vaultPath)}</b> · switch</button>
+        <button disabled={busy} onClick={() => setMode('recovery')}>Forgot password?</button>
       </div>
     </div></div>
   );
 }
 
-function PinEntry({ onSubmit, busy, formRef }: { onSubmit: (pin: string) => void; busy: boolean; formRef: React.RefObject<HTMLFormElement> }) {
+function PinEntry({ onSubmit, busy, formRef, inputRef }: { onSubmit: (pin: string) => void; busy: boolean; formRef: React.RefObject<HTMLFormElement>; inputRef: React.RefObject<HTMLInputElement> }) {
   const [pin, setPin] = useState('');
   return (
     <form ref={formRef} onSubmit={e => { e.preventDefault(); if (pin.length >= 4) { onSubmit(pin); setPin(''); } }}>
       <div className="pw">
-        <input type="password" inputMode="numeric" placeholder="PIN" value={pin} maxLength={12} autoFocus disabled={busy} aria-label="PIN"
+        <input ref={inputRef} type="password" inputMode="numeric" placeholder="PIN" value={pin} maxLength={12} autoFocus disabled={busy} aria-label="PIN"
           onChange={e => setPin(e.target.value.replace(/\D/g, ''))} />
         <button className="go" type="submit" aria-label="Unlock with PIN" disabled={busy || pin.length < 4}>{busy ? <span className="spin" /> : <Icon name="arrow" />}</button>
       </div>
@@ -176,7 +183,10 @@ function RecoveryFlow({ onBack, onError }: { onBack: () => void; onError: (e: un
     if (pw !== pw2) return setErr('The two passwords do not match.');
     setBusy(true); setErr('');
     try {
+      await flushLock();
       const r = await api.unlockRecovery(vaultPath, key, pw, null);
+      const { config, setConfig } = useStore.getState();
+      if (config.keyfiles[vaultPath]) { const keyfiles = { ...config.keyfiles }; delete keyfiles[vaultPath]; setConfig({ keyfiles }); } // no longer needed
       opened(r.data, r.path);
       useStore.getState().commit(d => ({ ...d, audit: [{ at: Date.now(), type: 'recovery', detail: 'Unlocked with recovery key; master password reset' }, ...d.audit] }));
       useStore.getState().toast('Master password reset. Your recovery key still works.');
@@ -200,7 +210,7 @@ function RecoveryFlow({ onBack, onError }: { onBack: () => void; onError: (e: un
 }
 
 function VaultPicker({ onBack }: { onBack: () => void }) {
-  const { config, vaultPath, info } = useStore();
+  const { config, vaultPath } = useStore();
   const recent = Array.from(new Set([vaultPath, ...(config.recentVaults ?? [])])).filter(Boolean);
   const pick = (p: string) => { useStore.setState({ vaultPath: p }); onBack(); };
   return (
@@ -219,7 +229,7 @@ function VaultPicker({ onBack }: { onBack: () => void }) {
       </div>
       <div className="row" style={{ marginTop: '1rem' }}>
         <button className="btn ghost" onClick={async () => { const p = await dialogs.openFile('Open a vault file', [{ name: 'Vault', extensions: ['vault'] }]); if (p) pick(p); }}><Icon name="upload" />Open vault file…</button>
-        <button className="btn ghost" onClick={() => useStore.setState({ phase: 'setup', vaultPath: info?.defaultVaultPath ?? vaultPath })}><Icon name="plus" />Create new vault</button>
+        <button className="btn ghost" onClick={() => useStore.setState({ phase: 'setup' })}><Icon name="plus" />Create new vault</button>
       </div>
     </div></div>
   );

@@ -11,7 +11,8 @@ const AMBIGUOUS = new Set('0Oo1lI|`\'"');
 
 /** Clamp a possibly garbage numeric option into [lo, hi]. */
 const clamp = (v: unknown, lo: number, hi: number, def: number) => {
-  const n = Math.floor(Number(v));
+  // Number(null) and Number('') are 0, which would silently mean "the minimum"
+  const n = typeof v === 'number' || (typeof v === 'string' && v.trim()) ? Math.floor(Number(v)) : NaN;
   return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : def;
 };
 

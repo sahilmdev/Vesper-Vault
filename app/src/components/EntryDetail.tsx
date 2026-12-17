@@ -12,6 +12,10 @@ import { EntryIcon, entryColor } from './EntryList';
 
 const normUrl = (v: string) => (/^[a-z]+:\/\//i.test(v) ? v : `https://${v}`);
 
+const open = (v: string) => openUrl(normUrl(v)).catch(() => useStore.getState().toast('Could not open that link', 'error'));
+/** "2027-01-15" alone is read as UTC, which is the day before in some time zones. */
+const localDate = (v: string) => new Date(/^\d{4}-\d\d-\d\d$/.test(v) ? `${v}T00:00:00` : v).getTime() || undefined;
+
 function FieldRow({ f, e }: { f: Field; e: Entry }) {
   const { copy, openModal, data, select } = useStore();
   const [shown, setShown] = useState(false);
@@ -22,8 +26,8 @@ function FieldRow({ f, e }: { f: Field; e: Entry }) {
   if (!f.value) return null;
   let value: React.ReactNode = f.value;
   if (secret) value = shown ? <span className="secret"><Secret value={f.value} /></span> : <span className="dots">{'•'.repeat(Math.min(14, Math.max(8, f.value.length)))}</span>;
-  else if (f.kind === 'url') value = <span className="lnk" onClick={() => openUrl(normUrl(f.value))}>{f.value.replace(/^https?:\/\//, '')}</span>;
-  else if (f.kind === 'date') value = formatDate(new Date(f.value).getTime() || undefined) === '—' ? f.value : formatDate(new Date(f.value).getTime());
+  else if (f.kind === 'url') value = <span className="lnk" onClick={() => open(f.value)}>{f.value.replace(/^https?:\/\//, '')}</span>;
+  else if (f.kind === 'date') value = formatDate(localDate(f.value)) === '—' ? f.value : formatDate(localDate(f.value));
   else if (f.kind === 'link') {
     const t = data?.entries.find(x => x.id === f.value);
     value = t ? <span className="lnk" onClick={() => select(t.id)}><Icon name="link" style={{ width: '.9rem', height: '.9rem', verticalAlign: '-2px', marginRight: '.3rem' }} />{t.title}</span> : <span className="faint">Linked entry was deleted</span>;
@@ -32,9 +36,9 @@ function FieldRow({ f, e }: { f: Field; e: Entry }) {
   return (
     <div className={`f ${isPw ? 'pwf' : ''}`}>
       <label title={f.label}>{f.label}</label>
-      <div className={`v ${mono && f.kind !== 'link' ? 'mono' : ''} ${f.kind === 'multiline' ? 'wrap' : ''}`}>{value}</div>
+      <div className={`v ${mono && f.kind !== 'link' ? 'mono' : ''} ${f.kind === 'multiline' || (secret && shown) ? 'wrap' : ''}`}>{value}</div>
       <div className="acts">
-        {f.kind === 'url' && <button title="Open in browser" onClick={() => openUrl(normUrl(f.value))}><Icon name="ext" /></button>}
+        {f.kind === 'url' && <button title="Open in browser" onClick={() => open(f.value)}><Icon name="ext" /></button>}
         {secret && <button title="Show large" onClick={() => openModal({ kind: 'largeType', value: f.value, label: f.label })}><Icon name="type" /></button>}
         {secret && <button title={shown ? 'Hide' : 'Reveal'} onClick={() => setShown(!shown)}><Icon name={shown ? 'eyeoff' : 'eye'} /></button>}
         {f.kind !== 'link' && <button title="Copy" onClick={() => copy(f.value, f.label, e.id)}><Icon name="copy" /></button>}
@@ -80,7 +84,7 @@ export function EntryDetail() {
     const a = e!.attachments.find(x => x.id === id);
     if (!a) return;
     const p = await dialogs.saveFile('Save attachment', a.name);
-    if (!p) return;
+    if (!p || !useStore.getState().data) return; // locked while the file dialog was open
     try { await api.writeFileBase64(p, a.data); toast('Attachment saved (unencrypted copy)'); } catch (x) { toast(parseError(x).message, 'error'); }
   }
 
@@ -113,7 +117,7 @@ export function EntryDetail() {
 
         {visible.length > 0 ? (
           <div className="fields">{e.fields.map(f => <FieldRow key={f.id} f={f} e={e} />)}</div>
-        ) : !e.notes && <div className="empty" style={{ padding: '2.5rem 0', textAlign: 'left' }}>No details saved yet. <button className="link" onClick={() => startEdit(e.id)}>Add some</button></div>}
+        ) : !e.notes && <div className="empty" style={{ padding: '2.5rem 0', textAlign: 'left' }}>No details saved yet. {!deleted && <button className="link" onClick={() => startEdit(e.id)}>Add some</button>}</div>}
 
         {e.notes && (<>
           <div className="sectlabel">Notes<button className="ib plain" title="Copy notes" onClick={() => useStore.getState().copy(e.notes, 'Notes', e.id)}><Icon name="copy" /></button></div>
@@ -145,9 +149,9 @@ export function EntryDetail() {
           {e.history.length > 0 && <button onClick={() => openModal({ kind: 'history', entryId: e.id })}>{e.history.length} earlier version{e.history.length === 1 ? '' : 's'}</button>}
           {!deleted && <button onClick={async () => {
             const copyE: Entry = { ...structuredClone(e), id: crypto.randomUUID().replace(/-/g, ''), title: `${e.title} (copy)`, history: [], createdAt: Date.now(), updatedAt: Date.now() };
-            await commit(d => ({ ...d, entries: [...d.entries, copyE] }));
+            const saving = commit(d => ({ ...d, entries: [...d.entries, copyE] }));
             useStore.getState().select(copyE.id);
-            toast('Duplicated');
+            if (await saving) toast('Duplicated');
           }}>Duplicate</button>}
         </div>
       </div>

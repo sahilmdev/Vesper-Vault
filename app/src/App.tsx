@@ -36,16 +36,14 @@ function useLocking() {
     const evs = ['pointerdown', 'keydown', 'wheel', 'mousemove'] as const;
     evs.forEach(e => window.addEventListener(e, act, { passive: true }));
     const timer = setInterval(() => {
-      const s = useStore.getState();
-      if (s.phase === 'unlocked' && s.config.autoLockMinutes > 0 && Date.now() - s.lastActivity > s.config.autoLockMinutes * 60000) {
-        s.lockNow(true);
-        s.toast('Locked after inactivity');
-      }
+      useStore.getState().checkIdle();
     }, 5000);
-    const vis = () => { const s = useStore.getState(); if (document.hidden && s.config.lockOnMinimize && s.phase === 'unlocked') s.lockNow(false); };
+    const hidden = () => { const s = useStore.getState(); if (s.config.lockOnMinimize && s.phase === 'unlocked') s.lockNow(false); };
+    const vis = () => { if (document.hidden) hidden(); };
     document.addEventListener('visibilitychange', vis);
     const offs: Promise<() => void>[] = [
       onBackendEvent('system-lock', () => { const s = useStore.getState(); if (s.config.lockOnSystemLock && s.phase === 'unlocked') s.lockNow(false); }),
+      onBackendEvent('window-hidden', hidden), // closed to the tray
       onBackendEvent('tray-lock', () => { const s = useStore.getState(); if (s.phase === 'unlocked') s.lockNow(false); }),
     ];
     return () => {
@@ -83,15 +81,16 @@ function Modals() {
 }
 
 function Unlocked() {
-  const { view, editing, search, noticeAfterUnlock } = useStore();
+  const { view, editing, search, noticeAfterUnlock, unsaved, saveError, commit } = useStore();
   const health = view.kind === 'health' && !search.trim() && !editing;
   return (
     <main className="app">
       <Sidebar />
       {health ? <HealthView /> : <><EntryList />{editing ? <EntryEditor key={editing.id} /> : <EntryDetail />}</>}
-      {noticeAfterUnlock && (
+      {(noticeAfterUnlock || unsaved) && (
         <div className="toasts" style={{ bottom: '5rem' }}>
-          <div className="toast error" onClick={() => useStore.setState({ noticeAfterUnlock: null })}><Icon name="warn" /><span>{noticeAfterUnlock}</span><Icon name="x" /></div>
+          {unsaved && <div className="toast error" role="alert"><Icon name="warn" /><span>Your latest changes are not saved: {saveError}</span><button className="link" style={{ whiteSpace: 'nowrap' }} onClick={async () => { const ok = await commit(d => d); useStore.getState().toast(ok ? 'Saved' : 'Still could not save', ok ? 'info' : 'error'); }}>Try again</button></div>}
+          {noticeAfterUnlock && <div className="toast error" onClick={() => useStore.setState({ noticeAfterUnlock: null })}><Icon name="warn" /><span>{noticeAfterUnlock}</span><Icon name="x" /></div>}
         </div>
       )}
     </main>

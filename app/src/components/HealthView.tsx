@@ -1,6 +1,7 @@
-import { useMemo, useState } from 'react';
+import { useState } from 'react';
 import { useStore } from '../store';
-import { health, subtitle, formatDate, relTime } from '../lib/vaultOps';
+import { useHealth } from '../health';
+import { subtitle, formatDate, relTime } from '../lib/vaultOps';
 import type { Entry } from '../types';
 import { EntryIcon, entryColor } from './EntryList';
 
@@ -13,10 +14,19 @@ const INFO: Record<Key, [string, string]> = {
 };
 
 export function HealthView() {
-  const { data, select, startEdit } = useStore();
-  const h = useMemo(() => (data ? health(data) : null), [data]);
+  const { data, startEdit } = useStore();
+  const { result: h, done, total } = useHealth();
   const [tab, setTab] = useState<Key>('weak');
-  if (!data || !h) return null;
+  if (!data) return null;
+  if (!h) return (
+    <section className="col detail" style={{ gridColumn: '2 / 4' }}>
+      <div className="healthwrap" style={{ maxWidth: '62rem' }}>
+        <div className="crumb">Checked on this device only · nothing is sent online</div>
+        <h1 style={{ fontWeight: 500, fontSize: '2.4rem', letterSpacing: '-.03em', marginBottom: '1.6rem' }}>Password health</h1>
+        <div className="score" role="status"><span className="spin" /><div className="muted">Checking passwords… {done} of {total}</div></div>
+      </div>
+    </section>
+  );
   const list: Entry[] = h[tab];
   const tone = h.score >= 80 ? 'var(--ok)' : h.score >= 50 ? 'var(--warn)' : 'var(--danger)';
   return (
@@ -44,7 +54,7 @@ export function HealthView() {
               <EntryIcon e={e} color={entryColor(data, e)} />
               <div className="tx"><div className="t">{e.title || 'Untitled'}</div><div className="s">{subtitle(e)} · {tab === 'expiring' ? `change by ${formatDate(e.expiresAt)}` : `password set ${relTime(e.passwordChangedAt ?? e.createdAt)}`}</div></div>
               <button className="btn ghost sm" onClick={() => useStore.setState({ view: { kind: 'all' }, selectedId: e.id })}>Open</button>
-              <button className="btn primary sm" onClick={() => { useStore.setState({ view: { kind: 'all' } }); select(e.id); startEdit(e.id); }}>Fix</button>
+              <button className="btn primary sm" onClick={() => { useStore.setState({ view: { kind: 'all' } }); startEdit(e.id); }}>Fix</button>
             </div>
           ))}
           {!list.length && <div className="empty" style={{ padding: '2rem 0', textAlign: 'left' }}>Nothing here. Nice.</div>}

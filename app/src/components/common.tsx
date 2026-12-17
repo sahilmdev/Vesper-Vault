@@ -2,9 +2,29 @@ import { createContext, useContext, useEffect, useRef, useState, type ReactNode 
 import { createPortal } from 'react-dom';
 import { Icon } from './Icon';
 import { useStore } from '../store';
-import { strength } from '../lib/strength';
+import { clearStrengthCache, strength } from '../lib/strength';
 
 export function Modal({ title, onClose, children, footer, size = '', isConfirm = false }: { title: string; onClose: () => void; children: ReactNode; footer?: ReactNode; size?: '' | 'wide' | 'xwide'; isConfirm?: boolean }) {
+  const overlay = useRef<HTMLDivElement>(null);
+  const [opener] = useState(() => document.activeElement as HTMLElement | null);
+  // Keyboard focus moves into the dialog, stays there while it is the top one, and returns afterwards.
+  useEffect(() => {
+    const el = overlay.current!;
+    if (!el.contains(document.activeElement)) (el.querySelector<HTMLElement>('[data-autofocus], input, select, textarea') ?? el.querySelector<HTMLElement>('.modal'))?.focus();
+    const tab = (e: KeyboardEvent) => {
+      const open = document.querySelectorAll('.overlay');
+      if (e.key !== 'Tab' || open[open.length - 1] !== el) return;
+      const can = [...el.querySelectorAll<HTMLElement>('button, input, select, textarea, [tabindex="0"]')].filter(x => !(x as HTMLButtonElement).disabled && x.offsetParent);
+      const at = can.indexOf(document.activeElement as HTMLElement);
+      if (!can.length || (at > 0 && at < can.length - 1)) return;
+      if (at < 0 || (e.shiftKey ? at === 0 : at === can.length - 1)) { e.preventDefault(); (e.shiftKey ? can[can.length - 1] : can[0])?.focus(); }
+    };
+    window.addEventListener('keydown', tab);
+    return () => {
+      window.removeEventListener('keydown', tab);
+      if (opener?.isConnected && document.activeElement === document.body) opener.focus();
+    };
+  }, [opener]);
   useEffect(() => {
     // Escape closes only the top-most dialog: a confirm prompt over another modal must not close both
     const k = (e: KeyboardEvent) => { if (e.key === 'Escape' && (isConfirm || !useStore.getState().confirmReq)) onClose(); };
@@ -12,8 +32,8 @@ export function Modal({ title, onClose, children, footer, size = '', isConfirm =
     return () => window.removeEventListener('keydown', k);
   }, [onClose, isConfirm]);
   return createPortal(
-    <div className="overlay" onMouseDown={e => { if (e.target === e.currentTarget) onClose(); }}>
-      <div className={`modal ${size}`} role="dialog" aria-modal="true" aria-label={title}>
+    <div className="overlay" ref={overlay} onMouseDown={e => { if (e.target === e.currentTarget) onClose(); }}>
+      <div className={`modal ${size}`} role="dialog" tabIndex={-1} aria-modal="true" aria-label={title}>
         <div className="mhead"><h3>{title}</h3><button className="ib plain" onClick={onClose} aria-label="Close"><Icon name="x" /></button></div>
         {size === 'xwide' ? children : <div className="mbody">{children}</div>}
         {footer && <div className="mfoot">{footer}</div>}
@@ -29,8 +49,9 @@ export function ConfirmHost() {
   return (
     <Modal title={req.title} onClose={() => req.resolve(false)} isConfirm
       footer={<>
-        <button className="btn ghost" onClick={() => req.resolve(false)}>Cancel</button>
-        <button className={`btn ${req.danger ? 'danger' : 'primary'}`} autoFocus onClick={() => req.resolve(true)}>{req.confirmLabel ?? 'Confirm'}</button>
+        {/* destructive prompts start on Cancel, so a held or repeated Enter cannot confirm them */}
+        <button className="btn ghost" autoFocus={!!req.danger} data-autofocus={req.danger || undefined} onClick={() => req.resolve(false)}>Cancel</button>
+        <button className={`btn ${req.danger ? 'danger' : 'primary'}`} autoFocus={!req.danger} data-autofocus={!req.danger || undefined} onClick={() => req.resolve(true)}>{req.confirmLabel ?? 'Confirm'}</button>
       </>}>
       {req.body && <p className="muted" style={{ lineHeight: 1.6 }}>{req.body}</p>}
     </Modal>
@@ -64,6 +85,8 @@ export function Switch({ on, onChange, label }: { on: boolean; onChange: (v: boo
 
 export function StrengthBars({ value, showLabel = true }: { value: string; showLabel?: boolean }) {
   const s = strength(value);
+  // a master password typed on the setup or recovery screen must not stay behind in the score cache
+  useEffect(() => () => { if (useStore.getState().phase !== 'unlocked') clearStrengthCache(); }, []);
   return (
     <div className="row" style={{ gap: '.7rem' }}>
       <div className={`bars s${s.score}`}>{[0, 1, 2, 3].map(i => <i key={i} className={value && i < Math.max(1, s.score) ? 'on' : ''} />)}</div>
@@ -100,11 +123,11 @@ export function Menu({ x, y, onClose, children }: { x: number; y: number; onClos
   return createPortal(<div ref={ref} className="menu" style={{ left: pos.x, top: pos.y }} onClick={onClose}>{children}</div>, document.body);
 }
 
-export function PasswordInput({ value, onChange, placeholder, autoFocus, id }: { value: string; onChange: (v: string) => void; placeholder?: string; autoFocus?: boolean; id?: string }) {
+export function PasswordInput({ value, onChange, placeholder, autoFocus, id, onEnter }: { value: string; onChange: (v: string) => void; placeholder?: string; autoFocus?: boolean; id?: string; onEnter?: () => void }) {
   const [show, setShow] = useState(false);
   return (
     <div className="valwrap row" style={{ position: 'relative' }}>
-      <input id={id} className="input mono" type={show ? 'text' : 'password'} value={value} onChange={e => onChange(e.target.value)} placeholder={placeholder} autoFocus={autoFocus} spellCheck={false} autoComplete="off" />
+      <input id={id} className="input mono" type={show ? 'text' : 'password'} value={value} onChange={e => onChange(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && onEnter) { e.preventDefault(); onEnter(); } }} placeholder={placeholder} autoFocus={autoFocus} spellCheck={false} autoComplete="off" />
       <button type="button" className="ib plain" onClick={() => setShow(!show)} aria-label={show ? 'Hide' : 'Show'} style={{ position: 'absolute', right: '.2rem' }}><Icon name={show ? 'eyeoff' : 'eye'} /></button>
     </div>
   );

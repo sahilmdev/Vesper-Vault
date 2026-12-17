@@ -18,7 +18,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
@@ -213,6 +213,16 @@ pub fn rewrap_recovery(header: &Header, dek: &[u8; 32]) -> Result<(Header, Strin
     Ok((h, key))
 }
 
+/// True when `bytes` is an intact-looking vault that has nothing to do with the open one: our data
+/// key does not open it and it shares no key slot with our header. A damaged or older copy of our
+/// own vault is not "foreign".
+pub fn is_foreign(bytes: &[u8], header: &Header, dek: &[u8; 32]) -> bool {
+    match read_header(bytes) {
+        Ok(h) => !h.slots.iter().any(|a| header.slots.iter().any(|b| a.salt == b.salt)) && decrypt_with_dek(bytes, dek).is_err(),
+        Err(_) => false,
+    }
+}
+
 /// Crash-safe write: write to a temp file in the same folder, flush to disk, read it back and
 /// verify it decrypts, then atomically replace the old file. A crash at any point leaves
 /// either the old or the new vault intact, never a half-written one.
@@ -225,24 +235,26 @@ pub fn write_atomic(path: &Path, header: &Header, dek: &[u8; 32], payload: &[u8]
         path.file_name().and_then(|n| n.to_str()).unwrap_or("vault"),
         hex(&crypto::random_bytes::<4>())
     ));
-    {
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(&bytes)?;
+    write_then_rename(&tmp, path, &bytes, || match decrypt_with_dek(&fs::read(&tmp)?, dek) {
+        Ok((_, pt)) if pt.as_slice() == payload => Ok(()),
+        _ => Err(VaultError::Corrupt),
+    })
+}
+
+/// Writes `tmp`, flushes it, runs `check`, then renames it over `dest`. On any error (disk full,
+/// unplugged drive, failed check) the temp file is removed and `dest` is untouched.
+fn write_then_rename(tmp: &Path, dest: &Path, bytes: &[u8], check: impl FnOnce() -> Result<(), VaultError>) -> Result<(), VaultError> {
+    let write = || -> Result<(), VaultError> {
+        let mut f = fs::File::create(tmp)?;
+        f.write_all(bytes)?;
         f.sync_all()?;
+        Ok(())
+    };
+    let r = write().and_then(|_| check()).and_then(|_| fs::rename(tmp, dest).map_err(Into::into));
+    if r.is_err() {
+        let _ = fs::remove_file(tmp);
     }
-    let verify = fs::read(&tmp)?;
-    match decrypt_with_dek(&verify, dek) {
-        Ok((_, pt)) if pt.as_slice() == payload => {}
-        _ => {
-            let _ = fs::remove_file(&tmp);
-            return Err(VaultError::Corrupt);
-        }
-    }
-    if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e.into());
-    }
-    Ok(())
+    r
 }
 
 fn hex(b: &[u8]) -> String {
@@ -256,8 +268,11 @@ pub fn backup_dir(vault: &Path) -> PathBuf {
 }
 
 fn stamp() -> String {
-    // UTC timestamp, sortable, plus a random suffix so two saves in one second never collide.
-    let s = now_secs();
+    // UTC timestamp plus the fraction of the second in 1/65536 steps, so names sort in the order
+    // they were made even when several saves land in the same second.
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    let s = t.as_secs();
+    let frac = (t.subsec_nanos() as u64 * 65536 / 1_000_000_000) as u16;
     let (d, rem) = (s / 86400, s % 86400);
     let (y, m, dd) = civil_from_days(d as i64);
     format!(
@@ -265,7 +280,7 @@ fn stamp() -> String {
         rem / 3600,
         (rem / 60) % 60,
         rem % 60,
-        hex(&crypto::random_bytes::<2>())
+        hex(&frac.to_be_bytes())
     )
 }
 
@@ -282,18 +297,25 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (yoe + era * 400 + if m <= 2 { 1 } else { 0 }, m, d)
 }
 
-/// Copies `file` into `dir` with a timestamp and keeps only the newest `keep` copies.
-pub fn rotate_backup(file: &Path, dir: &Path, keep: usize) -> Result<(), VaultError> {
-    if !file.exists() || keep == 0 {
-        return Ok(());
+/// Creation time from a vault's header. Stable across password and recovery-key changes, so it
+/// tells apart two vaults with the same file name. None if the header cannot be read.
+fn created_of(mut src: impl Read) -> Option<u64> {
+    let mut head = [0u8; 12];
+    src.read_exact(&mut head).ok()?;
+    let hlen = u32::from_le_bytes(head[8..12].try_into().unwrap());
+    if &head[..8] != MAGIC || hlen > 64 * 1024 {
+        return None;
     }
-    fs::create_dir_all(dir)?;
-    let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("vault");
-    fs::copy(file, dir.join(format!("{stem}-{}.vault", stamp())))?;
+    let mut json = vec![0u8; hlen as usize];
+    src.read_exact(&mut json).ok()?;
+    serde_json::from_slice::<Header>(&json).ok().map(|h| h.created)
+}
+
+/// Our own "<stem>-YYYYMMDD-..." copies in `dir`: another vault whose name merely starts with
+/// the same stem (e.g. "personal-work" vs "personal") in a shared backup folder is not listed.
+fn list_backups(dir: &Path, stem: &str) -> Result<Vec<PathBuf>, VaultError> {
     let prefix = format!("{stem}-");
-    // Only our own "<stem>-YYYYMMDD-..." copies: another vault whose name merely starts with
-    // the same stem (e.g. "personal-work" vs "personal") in a shared backup folder is untouched.
-    let mut list: Vec<PathBuf> = fs::read_dir(dir)?
+    Ok(fs::read_dir(dir)?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| {
             p.extension().map(|x| x == "vault").unwrap_or(false)
@@ -303,8 +325,52 @@ pub fn rotate_backup(file: &Path, dir: &Path, keep: usize) -> Result<(), VaultEr
                     .map(|r| r.len() > 9 && r.as_bytes()[..8].iter().all(u8::is_ascii_digit) && r.as_bytes()[8] == b'-')
                     .unwrap_or(false)
         })
-        .collect();
-    list.sort();
+        .collect())
+}
+
+fn stem_of(file: &Path) -> &str {
+    file.file_stem().and_then(|s| s.to_str()).unwrap_or("vault")
+}
+
+/// Backup taken before the vault file is replaced. Does nothing when this exact file is already
+/// backed up, so saves that keep failing do not push the older versions out.
+pub fn backup_before_write(file: &Path, dir: &Path, keep: usize) -> Result<(), VaultError> {
+    if keep > 0 && dir.exists() {
+        let len = fs::metadata(file)?.len();
+        for b in list_backups(dir, stem_of(file))? {
+            if fs::metadata(&b).map(|m| m.len() == len).unwrap_or(false) && fs::read(&b)? == fs::read(file)? {
+                return Ok(());
+            }
+        }
+    }
+    rotate_backup(file, dir, keep)
+}
+
+/// Copies `file` into `dir` with a timestamp and keeps only the newest `keep` copies.
+pub fn rotate_backup(file: &Path, dir: &Path, keep: usize) -> Result<(), VaultError> {
+    if !file.exists() || keep == 0 {
+        return Ok(());
+    }
+    fs::create_dir_all(dir)?;
+    let stem = stem_of(file);
+    let bytes = fs::read(file)?;
+    let new = loop {
+        let p = dir.join(format!("{stem}-{}.vault", stamp()));
+        if !p.exists() {
+            break p;
+        }
+    };
+    // temp + rename: a full disk or an unplugged drive must not leave half a backup that later
+    // counts as a good one
+    write_then_rename(&new.with_extension("tmp"), &new, &bytes, || Ok(()))?;
+    // Prune only copies of this very vault: one with the same file name from another folder may
+    // share `dir`.
+    let id = created_of(bytes.as_slice());
+    let mut list = list_backups(dir, stem)?;
+    list.retain(|p| *p == new || fs::File::open(p).map(|f| created_of(f) == id).unwrap_or(false));
+    // Oldest first. Copies dated after the one just made come from a wrong clock and go first;
+    // otherwise they would make every new backup look like the oldest one.
+    list.sort_by_key(|p| (*p <= new, p.clone()));
     while list.len() > keep {
         let _ = fs::remove_file(list.remove(0));
     }

@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { api, dialogs, parseError } from '../api';
-import { useStore } from '../store';
+import { flushLock, useStore } from '../store';
 import { emptyVault, FOLDER_COLORS } from '../lib/defaults';
 import { strength } from '../lib/strength';
 import { uid } from '../lib/random';
@@ -11,7 +11,7 @@ const STARTER = ['Email', 'Banks', 'Social', 'Work'];
 
 export function Setup() {
   const { info, vaultPath, config, opened, setConfig } = useStore();
-  const firstVault = !(config.recentVaults?.length);
+  const firstVault = !(config.recentVaults?.length) && !info?.vaultExists;
   const [step, setStep] = useState(0);
   const [path, setPath] = useState(firstVault ? info?.defaultVaultPath ?? vaultPath : '');
   const [pw, setPw] = useState('');
@@ -62,6 +62,7 @@ export function Setup() {
   async function create() {
     setBusy(true); setErr('');
     try {
+      await flushLock();
       if (await api.vaultExists(path)) { setBusy(false); return setErr('A file already exists at that location. Choose another name.'); }
       const data = emptyVault();
       if (starter) data.folders = STARTER.map((name, i) => ({ id: uid(), name, parentId: null, color: FOLDER_COLORS[i], order: i }));
@@ -98,10 +99,10 @@ export function Setup() {
           <h1>Choose a master password</h1>
           <p className="lead">This is the one password you need to remember. It is never stored anywhere, so nobody, including this app, can recover it without your recovery key.</p>
           <div className="stack">
-            <div><label className="label">Master password</label><PasswordInput value={pw} onChange={setPw} autoFocus /><div style={{ marginTop: '.55rem' }}><StrengthBars value={pw} /></div>
+            <div><label className="label">Master password</label><PasswordInput value={pw} onChange={setPw} autoFocus onEnter={next} /><div style={{ marginTop: '.55rem' }}><StrengthBars value={pw} /></div>
               {pw && s.warning && <p className="help">{s.warning}</p>}
               {pw && s.score < 3 && <p className="help" style={{ color: 'var(--warn)' }}>This could be guessed. A longer phrase of 4–5 random words is much stronger.</p>}</div>
-            <div><label className="label">Repeat it</label><PasswordInput value={pw2} onChange={setPw2} /></div>
+            <div><label className="label">Repeat it</label><PasswordInput value={pw2} onChange={setPw2} onEnter={next} /></div>
           </div>
         </>)}
 

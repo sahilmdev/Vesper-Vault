@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { useStore } from '../store';
+import { flushSaves, useStore } from '../store';
 import { api, dialogs, parseError } from '../api';
 import { FOLDER_COLORS } from '../lib/defaults';
 import { addAudit, childFolders, formatDate, normalize, relTime } from '../lib/vaultOps';
@@ -15,7 +15,7 @@ export function FolderDialog({ folder, parentId }: { folder?: Folder; parentId: 
   const [name, setName] = useState(folder?.name ?? '');
   const [color, setColor] = useState(folder?.color ?? FOLDER_COLORS[(data?.folders.length ?? 0) % FOLDER_COLORS.length]);
   const parent = data?.folders.find(f => f.id === parentId);
-  const save = async () => { if (!name.trim()) return; await saveFolder({ id: folder?.id, name: name.trim(), parentId, color }); closeModal(); };
+  const save = async () => { if (!name.trim()) return; closeModal(); await saveFolder({ id: folder?.id, name: name.trim(), parentId, color }); }; // closed first: a second click would create it twice
   return (
     <Modal title={folder ? 'Edit folder' : parent ? `New folder in ${parent.name}` : 'New folder'} onClose={closeModal}
       footer={<><button className="btn ghost" onClick={closeModal}>Cancel</button><button className="btn primary" onClick={save} disabled={!name.trim()}>{folder ? 'Save' : 'Create folder'}</button></>}>
@@ -53,7 +53,7 @@ export function LargeType({ value, label }: { value: string; label: string }) {
       <div className="bigtype secret">
         {[...value].map((c, i) => <div className="c" key={i}><b><Secret value={c} /></b><small>{i + 1}</small></div>)}
       </div>
-      <p className="faint" style={{ textAlign: 'center', fontSize: '.85rem' }}>{value.length} characters · numbers show each character's position</p>
+      <p className="faint" style={{ textAlign: 'center', fontSize: '.85rem' }}>{[...value].length} characters · numbers show each character's position</p>
     </Modal>
   );
 }
@@ -72,8 +72,8 @@ export function HistoryDialog({ entryId }: { entryId: string }) {
             <button className="btn ghost sm" onClick={() => setShown(shown === i ? null : i)}>{shown === i ? 'Hide' : 'Show'}</button>
             <button className="btn ghost sm" onClick={async () => {
               if (!(await confirm({ title: 'Restore this version?', body: 'The current version will be kept in history too.', confirmLabel: 'Restore' }))) return;
-              await commit(d => ({ ...d, entries: d.entries.map(x => x.id !== e.id ? x : { ...x, title: h.title, fields: h.fields, notes: h.notes, updatedAt: Date.now(), history: [{ at: x.updatedAt, title: x.title, fields: x.fields, notes: x.notes }, ...x.history].slice(0, 20) }) }));
-              toast('Version restored'); closeModal();
+              closeModal();
+              if (await commit(d => ({ ...d, entries: d.entries.map(x => x.id !== e.id ? x : { ...x, title: h.title, fields: h.fields, notes: h.notes, updatedAt: Date.now(), history: [{ at: x.updatedAt, title: x.title, fields: x.fields, notes: x.notes }, ...x.history].slice(0, 20) }) }))) toast('Version restored');
             }}><Icon name="restore" />Restore</button>
           </div>
           {shown === i && (
@@ -106,14 +106,18 @@ export function ImportDialog() {
       setFileName(p.split(/[\\/]/).pop() ?? p);
       if (p.toLowerCase().endsWith('.json')) {
         const j = JSON.parse(text);
-        if (j.format !== 'local-vault-export') throw new Error('Only JSON exported from this app is supported. For other apps, export as CSV.');
+        if (j?.format !== 'local-vault-export') throw new Error('Only JSON exported from this app is supported. For other apps, export as CSV.');
         const ids = new Map<string, string>();
         if (!Array.isArray(j.entries ?? []) || !Array.isArray(j.folders ?? [])) throw new Error('This export file is damaged.');
         const folders: Folder[] = (j.folders ?? []).filter((f: unknown) => f && typeof f === 'object').map((f: Folder) => { const id = crypto.randomUUID().replace(/-/g, ''); ids.set(f.id, id); return { ...f, id }; });
         folders.forEach(f => { f.parentId = f.parentId ? ids.get(f.parentId) ?? null : null; });
-        const entries = (j.entries ?? []).filter((e: unknown) => e && typeof e === 'object').map((e: any) => ({ ...e, id: crypto.randomUUID().replace(/-/g, ''), folderId: e.folderId ? ids.get(e.folderId) ?? null : null }));
-        await commit(d => addAudit(normalize({ ...d, folders: [...d.folders, ...folders], entries: [...d.entries, ...entries] }), 'import', `${entries.length} entries from JSON`));
-        toast(`Imported ${entries.length} entr${entries.length === 1 ? 'y' : 'ies'}`); closeModal();
+        const src: any[] = (j.entries ?? []).filter((e: unknown) => e && typeof e === 'object');
+        const eids = new Map<string, string>(src.map(e => [e.id, crypto.randomUUID().replace(/-/g, '')]));
+        // "link" fields point at other entries: follow them to the entries' new ids
+        const relink = (fs: any) => (Array.isArray(fs) ? fs.map(f => (f?.kind === 'link' ? { ...f, value: eids.get(f.value) ?? f.value } : f)) : fs);
+        const entries = src.map(e => ({ ...e, id: eids.get(e.id), folderId: e.folderId ? ids.get(e.folderId) ?? null : null, fields: relink(e.fields), history: Array.isArray(e.history) ? e.history.map((h: any) => ({ ...h, fields: relink(h?.fields) })) : [] }));
+        closeModal();
+        if (await commit(d => addAudit(normalize({ ...d, folders: [...d.folders, ...folders], entries: [...d.entries, ...entries] }), 'import', `${entries.length} entries from JSON`))) toast(`Imported ${entries.length} entr${entries.length === 1 ? 'y' : 'ies'}`);
         return;
       }
       setParsed(parseImport(text));
@@ -124,9 +128,8 @@ export function ImportDialog() {
 
   async function doImport() {
     if (!preview) return;
-    await commit(d => addAudit({ ...d, folders: [...d.folders, ...preview.folders], entries: [...d.entries, ...preview.entries] }, 'import', `${preview.entries.length} entries from ${parsed?.source}`));
-    toast(`Imported ${preview.entries.length} entr${preview.entries.length === 1 ? 'y' : 'ies'}`);
-    closeModal();
+    closeModal(); // first: a second click would import everything twice
+    if (await commit(d => addAudit({ ...d, folders: [...d.folders, ...preview.folders], entries: [...d.entries, ...preview.entries] }, 'import', `${preview.entries.length} entries from ${parsed?.source}`))) toast(`Imported ${preview.entries.length} entr${preview.entries.length === 1 ? 'y' : 'ies'}`);
   }
 
   return (
@@ -164,7 +167,7 @@ export function ImportDialog() {
 }
 
 export function ExportDialog() {
-  const { closeModal, data, commit, toast, vaultPath } = useStore();
+  const { closeModal, commit, toast, vaultPath, credentialError } = useStore();
   const [kind, setKind] = useState<'encrypted' | 'csv' | 'json'>('encrypted');
   const [pw, setPw] = useState('');
   const [kf, setKf] = useState<string | null>(null);
@@ -172,21 +175,31 @@ export function ExportDialog() {
   const [busy, setBusy] = useState(false);
   const plain = kind !== 'encrypted';
   async function go() {
-    if (!data) return;
+    if (busy || (plain && !pw)) return;
     setErr(''); setBusy(true);
     try {
-      if (plain) await api.verifyMaster(pw, kf);
+      if (plain) {
+        try { await api.verifyMaster(pw, kf); } catch (x) { setErr(credentialError(x)); return; }
+      }
       const base = (vaultPath.split(/[\\/]/).pop() ?? 'vault').replace(/\.vault$/, '');
       const stamp = new Date().toISOString().slice(0, 10);
       const ext = kind === 'encrypted' ? 'vault' : kind;
       const dest = await dialogs.saveFile('Export to…', `${base}-${stamp}.${ext}`, [{ name: ext.toUpperCase(), extensions: [ext] }]);
-      if (!dest) { setBusy(false); return; }
-      if (kind === 'encrypted') await api.exportEncrypted(dest);
+      if (!dest) return;
+      // read now, not before the file dialog: the vault may have locked while it was open
+      const data = useStore.getState().data;
+      if (!data) return;
+      if (kind === 'encrypted') {
+        // copies the file on disk, so the newest changes must be in it
+        await flushSaves();
+        if (useStore.getState().unsaved && !(await commit(d => d))) return;
+        await api.exportEncrypted(dest);
+      }
       else await api.writeTextFile(dest, kind === 'csv' ? exportCSV(data) : exportJSON(data));
       await commit(d => addAudit(d, 'export', kind));
       toast(plain ? 'Exported. Delete the file when you are done with it.' : 'Encrypted copy saved');
       closeModal();
-    } catch (x) { const p = parseError(x); setErr(p.lockedSeconds ? 'Too many wrong attempts.' : p.message); }
+    } catch (x) { const p = parseError(x); setErr(p.message); }
     finally { setBusy(false); }
   }
   return (
@@ -198,7 +211,7 @@ export function ExportDialog() {
         <button className={`opt ${kind === 'json' ? 'on' : ''}`} onClick={() => setKind('json')}><Icon name="file" /><div><b>JSON (unencrypted)</b><span>Everything, including notes and attachments. Re-importable here.</span></div></button>
         {plain && (<>
           <div className="banner"><Icon name="warn" />Anyone who gets this file can read all your passwords.</div>
-          <div><label className="label">Confirm with your master password</label><PasswordInput value={pw} onChange={setPw} autoFocus /></div>
+          <div><label className="label">Confirm with your master password</label><PasswordInput value={pw} onChange={setPw} autoFocus onEnter={go} /></div>
           <div><button className="btn ghost sm" onClick={async () => { const p = await dialogs.openFile('Key file (if your vault uses one)'); if (p) setKf(p); }}><Icon name="file" />{kf ? kf.split(/[\\/]/).pop() : 'Key file (if used)'}</button></div>
         </>)}
         {err && <div className="error-text">{err}</div>}

@@ -1,5 +1,7 @@
 import type { Entry, Field, FieldKind, Folder, VaultData } from '../types';
-import { parseCSV } from './csv';
+import { parseCSV, unguard } from './csv';
+import { CSV_HEADERS } from './exporters';
+import { TEMPLATES } from './templates';
 import { uid } from './random';
 import { FOLDER_COLORS } from './defaults';
 
@@ -15,10 +17,13 @@ export interface ParsedImport {
   mapping: Mapping[];
 }
 
+/** Source name for CSV files written by this app's own exportCSV. */
+const OWN = 'Vesper Vault';
+
 const ALIASES: [Role, RegExp][] = [
   ['title', /^(name|title|login_name|account|item name)$/i],
   ['url', /^(url|website|login_uri|uri|web site|hostname|login url)$/i],
-  ['username', /^(username|user ?name|login_username|login|user)$/i],
+  ['username', /^(username|user ?name|login_username|login name|login|user)$/i],
   ['email', /^(email|e-mail|email address)$/i],
   ['password', /^(password|login_password|pass)$/i],
   ['notes', /^(notes?|extra|comments?)$/i],
@@ -28,6 +33,7 @@ const ALIASES: [Role, RegExp][] = [
 
 export function detectSource(headers: string[]): string {
   const h = headers.map(x => x.toLowerCase().trim()).join(',');
+  if (h === CSV_HEADERS.join(',')) return OWN;
   if (h.includes('login_uri') && h.includes('login_password')) return 'Bitwarden';
   if (h.startsWith('url,username,password,totp,extra,name,grouping')) return 'LastPass';
   if (h.startsWith('name,url,username,password')) return 'Chrome / Edge';
@@ -44,11 +50,18 @@ export function guessRole(header: string): Role {
 }
 
 export function parseImport(text: string): ParsedImport {
-  const all = parseCSV(text);
+  let all = parseCSV(text);
+  // spreadsheets in many regions save "CSV" with semicolons or tabs
+  for (const d of [';', '\t']) if (all[0]?.length === 1) all = parseCSV(text, d);
   if (all.length < 1) throw new Error('The file is empty');
   const headers = all[0].map(h => h.trim());
   if (headers.length < 2) throw new Error('This does not look like a CSV export');
-  const rows = all.slice(1);
+  const source = detectSource(headers);
+  let rows = all.slice(1);
+  // "name, url, password" style: the space after each comma is layout, not part of the values
+  if (all[0].slice(1).every(h => h.startsWith(' '))) rows = rows.map(r => r.map(c => c.trim()));
+  // the title keeps its guard: it is only a label, and stays safe if exported elsewhere
+  if (source === OWN) rows = rows.map(r => r.map((c, i) => (headers[i]?.toLowerCase() === 'title' ? c : unguard(c))));
   const mapping = headers.map(header => ({ header, role: guessRole(header) }));
   // only one column may be the title / password etc.
   const seen = new Set<Role>();
@@ -58,7 +71,26 @@ export function parseImport(text: string): ParsedImport {
       seen.add(m.role);
     }
   }
-  return { source: detectSource(headers), headers, rows, mapping };
+  return { source, headers, rows, mapping };
+}
+
+const TEMPLATE_KINDS = new Map(TEMPLATES.flatMap(t => t.fields.map(([label, kind]) => [label.toLowerCase(), kind] as const)));
+
+/** Best guess for an extra field; anything that sounds secret stays masked. */
+const guessKind = (label: string, value: string): FieldKind =>
+  TEMPLATE_KINDS.get(label.toLowerCase())
+  ?? (value.includes('\n') ? 'multiline' : /pass|\bm?pin\b|secret|cv[vc]|seed|private|token/i.test(label) ? 'hidden' : 'text');
+
+/** Splits the "Label: value" lines that exportCSV writes. Lines that do not fit stay with the value above. */
+function splitExtra(text: string): { label: string; value: string }[] {
+  const out: { label: string; value: string }[] = [];
+  for (const line of text.split('\n')) {
+    const m = line.startsWith('  ') && out.length ? null : line.match(/^([^:]*): (.*)$/s);
+    if (m) out.push({ label: m[1], value: m[2] });
+    else if (out.length) out[out.length - 1].value += '\n' + line.replace(/^ {2}/, '');
+    else out.push({ label: 'Extra', value: line });
+  }
+  return out;
 }
 
 const hostTitle = (url: string) => {
@@ -71,7 +103,7 @@ export function buildEntries(p: ParsedImport, data: VaultData, targetFolder: str
   const newFolders: Folder[] = [];
   const findOrMake = (path: string): string | null => {
     let parent = targetFolder;
-    for (const name of path.split(/[/\\]/).map(s => s.trim()).filter(Boolean)) {
+    for (const name of path.split(p.source === OWN ? ' / ' : /[/\\]/).map(s => s.trim()).filter(Boolean)) {
       let f = folders.find(x => x.parentId === parent && x.name.toLowerCase() === name.toLowerCase());
       if (!f) {
         f = { id: uid(), name, parentId: parent, color: FOLDER_COLORS[folders.length % FOLDER_COLORS.length], order: folders.length };
@@ -83,29 +115,39 @@ export function buildEntries(p: ParsedImport, data: VaultData, targetFolder: str
     return parent;
   };
   const now = Date.now();
+  const own = p.source === OWN;
+  const col = (row: string[], name: string) => (own ? (row[CSV_HEADERS.indexOf(name)] ?? '').trim() : '');
   const entries: Entry[] = p.rows.map(row => {
     const fields: Field[] = [];
     let title = '', notes = '', folderId = targetFolder, favorite = false;
     const add = (label: string, value: string, kind: FieldKind) => { if (value.trim()) fields.push({ id: uid(), label, value, kind }); };
     p.mapping.forEach((m, i) => {
-      const v = (row[i] ?? '').trim();
+      const raw = row[i] ?? '';
+      const v = raw.trim();
       switch (m.role) {
         case 'title': title = v; break;
         case 'username': add('Username', v, 'text'); break;
         case 'email': add('Email', v, 'email'); break;
-        case 'password': add('Password', v, 'password'); break;
+        case 'password': add('Password', raw, 'password'); break;
         case 'url': add('Website', v, 'url'); break;
-        case 'notes': notes = v; break;
+        case 'notes': notes = v && raw; break;
         case 'folder': if (v) folderId = findOrMake(v); break;
         case 'favorite': favorite = /^(1|true|yes|y)$/i.test(v); break;
-        case 'field': add(m.header, v, 'text'); break;
+        case 'field':
+          if (own && m.header === 'tags') break;
+          if (own && m.header === 'extra') { if (v) for (const x of splitExtra(raw)) add(x.label, x.value, guessKind(x.label, x.value)); }
+          else add(m.header || `Column ${i + 1}`, raw, raw.includes('\n') ? 'multiline' : 'text');
+          break;
       }
     });
+    // an unquoted comma in the source file pushes the rest of the value past the last header
+    for (let i = p.mapping.length; i < row.length; i++) add(`Column ${i + 1}`, row[i], 'text');
+    const named = !!title;
     if (!title) title = hostTitle(fields.find(f => f.kind === 'url')?.value ?? '') || fields.find(f => f.label === 'Username')?.value || 'Imported item';
     return {
-      id: uid(), folderId, title, type: fields.some(f => f.kind === 'password') ? 'Login' : 'Secure note', fields, notes,
-      tags: ['imported'], favorite, attachments: [], history: [], createdAt: now, updatedAt: now, passwordChangedAt: now,
+      id: uid(), folderId, title, type: col(row, 'type') || (fields.some(f => f.kind === 'password') ? 'Login' : 'Secure note'), fields, notes,
+      tags: [...new Set(['imported', ...col(row, 'tags').split(',').map(t => t.trim()).filter(Boolean)])], favorite, attachments: [], history: [], createdAt: now, updatedAt: now, passwordChangedAt: now, named,
     };
-  }).filter(e => e.fields.length || e.notes);
+  }).filter(e => e.named || e.fields.length || e.notes).map(({ named: _, ...e }) => e);
   return { entries, folders: newFolders };
 }

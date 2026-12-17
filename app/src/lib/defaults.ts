@@ -49,6 +49,7 @@ export function mergeConfig(c: Partial<AppConfig> | undefined): AppConfig {
   for (const k of Object.keys(DEFAULT_CONFIG) as (keyof AppConfig)[]) {
     if (typeof DEFAULT_CONFIG[k] === 'boolean' && typeof m[k] !== 'boolean') (m as any)[k] = DEFAULT_CONFIG[k];
   }
+  if (m.recentVaults !== undefined) m.recentVaults = Array.isArray(m.recentVaults) ? m.recentVaults.filter(x => typeof x === 'string') : [];
   const num = (v: unknown, lo: number, hi: number, def: number) => {
     const n = Number(v);
     return v !== null && v !== '' && Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : def;

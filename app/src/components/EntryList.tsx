@@ -4,7 +4,8 @@ import { descendantIds, folderPath, live, matches, subtitle, initials, DAY, relT
 import type { Entry, VaultData } from '../types';
 import { Icon } from './Icon';
 import { DRAG_ENTRY } from './Sidebar';
-import { strength } from '../lib/strength';
+import { peekStrength } from '../lib/strength';
+import { useHealth } from '../health';
 
 export function useVisible(): { title: string; items: Entry[]; grouped: boolean } {
   const { data, view, search, sort, config } = useStore();
@@ -26,7 +27,7 @@ export function useVisible(): { title: string; items: Entry[]; grouped: boolean 
         default: items = L;
       }
     }
-    if (view.kind !== 'recent' && view.kind !== 'trash') items = sortEntries(items, sort);
+    if (search.trim() || (view.kind !== 'recent' && view.kind !== 'trash')) items = sortEntries(items, sort);
     return { title, items, grouped: !search.trim() && view.kind === 'all' && sort === 'name' };
   }, [data, view, search, sort, config.searchSecrets]);
 }
@@ -54,19 +55,21 @@ export function entryColor(d: VaultData, e: Entry) {
 }
 
 export function EntryList() {
-  const { data, view, selectedId, multi, select, toggleMulti, clearMulti, sort, setSort, trash, restore, destroy, confirm, openModal, toggleFavorite, config } = useStore();
+  const { data, view, selectedId, multi, select, toggleMulti, clearMulti, sort, setSort, trash, restore, destroy, confirm, openModal, setFavorite, config } = useStore();
   const { title, items, grouped } = useVisible();
+  useHealth(); // scores arrive in the background: show "weak" marks as they do
   if (!data) return null;
   // Shift-click ranges follow the on-screen order (grouped by top folder when grouping is on).
   const groups = new Map<string, Entry[]>();
   if (grouped) for (const e of items) { const k = topFolder(data, e); groups.set(k, [...(groups.get(k) ?? []), e]); }
   const order = [...groups.keys()].sort((a, b) => (a === 'Unfiled' ? 1 : b === 'Unfiled' ? -1 : a.localeCompare(b)));
   const ids = (grouped ? order.flatMap(k => groups.get(k)!) : items).map(e => e.id);
-  const inTrash = view.kind === 'trash';
+  // a search lists live entries even when started from the Trash: never offer permanent deletion for those
+  const inTrash = view.kind === 'trash' && !useStore.getState().search.trim();
 
   const row = (e: Entry) => {
     const pw = primaryPassword(e)?.value;
-    const weak = pw ? strength(pw).score <= 1 : false;
+    const weak = (pw ? peekStrength(pw)?.score ?? 4 : 4) <= 1;
     const expired = e.expiresAt && e.expiresAt < Date.now();
     return (
       <button
@@ -130,7 +133,7 @@ export function EntryList() {
             <button className="btn ghost sm" onClick={() => restore(sel)}>Restore</button>
             <button className="btn danger sm" onClick={async () => { if (await confirm({ title: `Delete ${sel.length} entries permanently?`, body: 'This cannot be undone.', confirmLabel: 'Delete', danger: true })) destroy(sel); }}>Delete</button>
           </> : <>
-            <button className="ib plain" title="Favourite" onClick={() => sel.forEach(toggleFavorite)}><Icon name="star" /></button>
+            <button className="ib plain" title="Favourite" onClick={() => setFavorite(sel, !sel.every(id => data.entries.find(e => e.id === id)?.favorite))}><Icon name="star" /></button>
             <button className="ib plain" title="Move to folder" onClick={() => openModal({ kind: 'move', ids: sel })}><Icon name="move" /></button>
             <button className="ib plain" title="Move to Trash" onClick={() => trash(sel)}><Icon name="trash" /></button>
           </>}

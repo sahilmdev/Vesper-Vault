@@ -92,14 +92,20 @@ mod imp {
         }
     }
 
-    /// Empties the clipboard only if nothing else was copied since our write.
-    pub fn clear_if_unchanged(seq: u32) {
-        if unsafe { GetClipboardSequenceNumber() } == seq && open_clipboard() {
-            unsafe {
-                let _ = EmptyClipboard();
-                let _ = CloseClipboard();
-            }
+    /// Empties the clipboard only if nothing else was copied since our write. Returns false if
+    /// another program kept the clipboard open, so the caller can try again.
+    pub fn clear_if_unchanged(seq: u32) -> bool {
+        if !open_clipboard() {
+            return false;
         }
+        // checked while we hold the clipboard, so nothing can be copied in between
+        unsafe {
+            if GetClipboardSequenceNumber() == seq {
+                let _ = EmptyClipboard();
+            }
+            let _ = CloseClipboard();
+        }
+        true
     }
 
     pub fn clear_clipboard_now() {
@@ -127,6 +133,19 @@ mod imp {
         }
     }
 
+    /// (volume serial, file index): the same for every spelling of one file or folder, including
+    /// \\localhost\C$ shares and hard links. None if it does not exist.
+    pub fn file_id(path: &std::path::Path) -> Option<(u32, u64)> {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+        use windows::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS};
+        // access 0 = attributes only; backup semantics lets folders be opened too
+        let f = std::fs::OpenOptions::new().access_mode(0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0).open(path).ok()?;
+        let mut i = BY_HANDLE_FILE_INFORMATION::default();
+        unsafe { GetFileInformationByHandle(HANDLE(f.as_raw_handle()), &mut i) }.ok()?;
+        let index = (u64::from(i.nFileIndexHigh) << 32) | u64::from(i.nFileIndexLow);
+        (index != 0).then_some((i.dwVolumeSerialNumber, index))
+    }
+
     #[allow(dead_code)]
     fn _unused(_: HGLOBAL) {}
 
@@ -141,7 +160,7 @@ mod imp {
     pub fn mirror_read(name: &str) -> Option<Vec<u8>> {
         use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_BINARY};
         let (k, v) = (wide(MIRROR_KEY), wide(name));
-        let mut buf = vec![0u8; 512];
+        let mut buf = vec![0u8; 4096];
         let mut len = buf.len() as u32;
         let rc = unsafe {
             RegGetValueW(
@@ -189,7 +208,8 @@ mod imp {
     pub fn hello_available() -> bool { false }
     pub fn hello_verify(_: isize, _: &str) -> Result<bool, String> { Err("Windows Hello is only available on Windows".into()) }
     pub fn copy_secret(_: &str) -> Result<u32, String> { Err("Clipboard not supported on this platform".into()) }
-    pub fn clear_if_unchanged(_: u32) {}
+    pub fn clear_if_unchanged(_: u32) -> bool { true }
+    pub fn file_id(_: &std::path::Path) -> Option<(u32, u64)> { None }
     pub fn clear_clipboard_now() {}
     pub fn set_capture_protection(_: isize, _: bool) -> bool { false }
     pub fn workstation_locked() -> bool { false }

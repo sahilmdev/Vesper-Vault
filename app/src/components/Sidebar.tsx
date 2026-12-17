@@ -1,6 +1,7 @@
 import { Fragment, useEffect, useMemo, useState } from 'react';
 import { useStore, type View } from '../store';
-import { childFolders, canMoveFolder, descendantIds, health, live } from '../lib/vaultOps';
+import { childFolders, canMoveFolder, descendantIds, live } from '../lib/vaultOps';
+import { useHealth } from '../health';
 import type { Folder } from '../types';
 import { Icon } from './Icon';
 import { Menu } from './common';
@@ -31,13 +32,13 @@ export function TopBar() {
 }
 
 export function Sidebar() {
-  const { data, view, setView, openModal, lockNow, deleteFolder, moveEntries, moveFolder, confirm } = useStore();
+  const { data, view, setView, openModal, requestLock, deleteFolder, moveEntries, moveFolder, confirm } = useStore();
   const [open, setOpen] = useState<Record<string, boolean>>({});
   const [menu, setMenu] = useState<{ x: number; y: number; folder: Folder } | null>(null);
   const [dropTarget, setDropTarget] = useState<string | null>(null);
 
   const entries = useMemo(() => (data ? live(data) : []), [data]);
-  const h = useMemo(() => (data ? health(data) : null), [data]);
+  const h = useHealth(s => s.result);
   const tags = useMemo(() => Array.from(new Set(entries.flatMap(e => e.tags))).sort(), [entries]);
   if (!data) return null;
 
@@ -97,7 +98,7 @@ export function Sidebar() {
         {nav({ kind: 'all' }, 'grid', 'All items', entries.length)}
         {nav({ kind: 'favorites' }, 'star', 'Favourites', entries.filter(e => e.favorite).length)}
         {nav({ kind: 'recent' }, 'clock', 'Recently used')}
-        {nav({ kind: 'health' }, 'shield', 'Password health', attention || '', attention > 0)}
+        {nav({ kind: 'health' }, 'shield', 'Password health', h ? attention || '' : '…', attention > 0)}
         {nav({ kind: 'trash' }, 'trash', 'Trash', trashCount || '')}
 
         <div className="navlabel">Folders<button onClick={() => openModal({ kind: 'folder', parentId: null })} aria-label="New folder" title="New folder"><Icon name="plus" /></button></div>
@@ -111,12 +112,12 @@ export function Sidebar() {
       </div>
       <div className="side-foot">
         <button className="footbtn" onClick={() => openModal({ kind: 'settings' })}><Icon name="gear" />Settings</button>
-        <button className="footbtn" onClick={() => lockNow(false)}><Icon name="lock" />Lock</button>
+        <button className="footbtn" onClick={() => requestLock(false)}><Icon name="lock" />Lock</button>
       </div>
 
       {menu && (
         <Menu x={menu.x} y={menu.y} onClose={() => setMenu(null)}>
-          <button onClick={() => { setView({ kind: 'folder', id: menu.folder.id }); useStore.getState().startNew(); }}><Icon name="plus" />New entry here</button>
+          <button onClick={async () => { if (await setView({ kind: 'folder', id: menu.folder.id })) useStore.getState().startNew(); }}><Icon name="plus" />New entry here</button>
           <button onClick={() => openModal({ kind: 'folder', parentId: menu.folder.id })}><Icon name="folder" />New subfolder</button>
           <button onClick={() => openModal({ kind: 'folder', folder: menu.folder, parentId: menu.folder.parentId })}><Icon name="edit" />Rename or recolour</button>
           {menu.folder.parentId && <button onClick={() => moveFolder(menu.folder.id, null)}><Icon name="up" />Move to top level</button>}

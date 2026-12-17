@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { flushSaves, useStore } from '../store';
+import { flushLock, flushSaves, useStore } from '../store';
 import { api, dialogs, parseError, setAutostart } from '../api';
 import { FONTS, MONO_FONTS } from '../lib/defaults';
 import { addAudit, formatBytes, formatDate, relTime } from '../lib/vaultOps';
@@ -116,12 +116,11 @@ function Unlock() {
             try { if (!(await api.helloCheck())) return toast('Windows Hello did not verify you', 'error'); }
             catch (e) { return toast(parseError(e).message, 'error'); }
           }
-          await commit(d => ({ ...d, settings: { ...d.settings, helloEnabled: v } }));
-          toast(v ? 'Windows Hello enabled' : 'Windows Hello disabled');
+          if (await commit(d => ({ ...d, settings: { ...d.settings, helloEnabled: v } }))) toast(v ? 'Windows Hello enabled' : 'Windows Hello disabled');
         }} />
       </Row>
       <Row title="PIN" desc={hasPin ? 'A PIN is set.' : '4–12 digits for quick re-unlock.'}>
-        {hasPin ? <button className="btn ghost sm" onClick={async () => { if (!(await confirm({ title: 'Remove PIN?', body: 'You will need your master password (or Windows Hello, if enabled) to unlock after locking.', confirmLabel: 'Remove PIN', danger: true }))) return; await commit(d => ({ ...d, settings: { ...d.settings, pinHash: undefined } })); toast('PIN removed'); }}>Remove PIN</button> : (
+        {hasPin ? <button className="btn ghost sm" onClick={async () => { if (!(await confirm({ title: 'Remove PIN?', body: 'You will need your master password (or Windows Hello, if enabled) to unlock after locking.', confirmLabel: 'Remove PIN', danger: true }))) return; if (await commit(d => ({ ...d, settings: { ...d.settings, pinHash: undefined } }))) toast('PIN removed'); }}>Remove PIN</button> : (
           <form className="row" onSubmit={async e => {
             e.preventDefault();
             if (pin !== pin2) return toast('The two PINs do not match', 'error');
@@ -129,7 +128,7 @@ function Unlock() {
               if (!(await confirm({ title: 'This PIN is easy to guess', body: 'Repeated or sequential digits are the first ones people try. Use it anyway?', confirmLabel: 'Use anyway' }))) return;
             }
             setPinBusy(true);
-            try { const h = await api.hashPin(pin); await commit(d => ({ ...d, settings: { ...d.settings, pinHash: h } })); setPin(''); setPin2(''); toast('PIN set'); }
+            try { const h = await api.hashPin(pin); const ok = await commit(d => ({ ...d, settings: { ...d.settings, pinHash: h } })); setPin(''); setPin2(''); if (ok) toast('PIN set'); }
             catch (x) { toast(parseError(x).message, 'error'); } finally { setPinBusy(false); }
           }}>
             <input className="input mono" style={{ width: '8rem' }} type="password" inputMode="numeric" placeholder="New PIN" aria-label="New PIN" value={pin} maxLength={12} onChange={e => setPin(e.target.value.replace(/\D/g, ''))} />
@@ -145,7 +144,7 @@ function Unlock() {
 }
 
 function MasterPassword() {
-  const { toast, commit } = useStore();
+  const { toast, commit, credentialError } = useStore();
   const [open, setOpen] = useState(false);
   const [cur, setCur] = useState(''); const [curKf, setCurKf] = useState<string | null>(null);
   const [pw, setPw] = useState(''); const [pw2, setPw2] = useState(''); const [kf, setKf] = useState<string | null>(null);
@@ -155,6 +154,7 @@ function MasterPassword() {
   const pick = async (set: (p: string) => void) => { const p = await dialogs.openFile('Choose key file'); if (p) set(p); };
   const make = async () => { const p = await dialogs.saveFile('Save new key file', 'vault.key'); if (p) { try { await api.generateKeyfile(p); setKf(p); } catch (e) { setErr(parseError(e).message); } } };
   async function go() {
+    if (busy || !cur) return;
     setErr('');
     if (pw.length < 8) return setErr('Use at least 8 characters.');
     if (pw !== pw2) return setErr('The new passwords do not match.');
@@ -163,9 +163,14 @@ function MasterPassword() {
       // change_password re-encrypts the file as it is on disk: let queued saves land first so none are lost
       await flushSaves();
       await api.changePassword(cur, curKf, pw, kf);
+      // the lock screen fills in the remembered key file: it must be the new one from now on
+      const { config, vaultPath, setConfig } = useStore.getState();
+      const keyfiles = { ...config.keyfiles };
+      if (kf && config.rememberKeyfile) keyfiles[vaultPath] = kf; else delete keyfiles[vaultPath];
+      if (keyfiles[vaultPath] !== config.keyfiles[vaultPath]) setConfig({ keyfiles });
       await commit(d => addAudit(d, 'password-changed', kf ? 'with key file' : undefined));
-      toast('Master password changed'); setOpen(false); setCur(''); setPw(''); setPw2('');
-    } catch (e) { const p = parseError(e); setErr(p.lockedSeconds ? 'Too many wrong attempts. Locked for 30 minutes.' : p.message); }
+      toast('Master password changed'); setOpen(false); setCur(''); setPw(''); setPw2(''); setCurKf(null); setKf(null);
+    } catch (e) { setErr(credentialError(e)); }
     finally { setBusy(false); }
   }
   return (
@@ -178,7 +183,7 @@ function MasterPassword() {
           <div><label className="label">Current master password</label><PasswordInput value={cur} onChange={setCur} autoFocus /></div>
           {meta?.keyfile && <div className="row"><button className="btn ghost sm" onClick={() => pick(setCurKf)}><Icon name="file" />{curKf ? curKf.split(/[\\/]/).pop() : 'Current key file'}</button></div>}
           <div><label className="label">New master password</label><PasswordInput value={pw} onChange={setPw} /><div style={{ marginTop: '.5rem' }}><StrengthBars value={pw} /></div></div>
-          <div><label className="label">Repeat new password</label><PasswordInput value={pw2} onChange={setPw2} /></div>
+          <div><label className="label">Repeat new password</label><PasswordInput value={pw2} onChange={setPw2} onEnter={go} /></div>
           <div className="row" style={{ flexWrap: 'wrap' }}>
             <span className="muted" style={{ fontSize: '.88rem' }}>New key file:</span>
             {kf ? <span className="tag">{kf.split(/[\\/]/).pop()} <button onClick={() => setKf(null)}>×</button></span> : <span className="faint" style={{ fontSize: '.88rem' }}>none</span>}
@@ -193,10 +198,16 @@ function MasterPassword() {
 }
 
 function RecoveryKey() {
-  const { toast, commit, copy } = useStore();
+  const { toast, commit, copy, credentialError } = useStore();
   const [open, setOpen] = useState(false);
   const [pw, setPw] = useState(''); const [kf, setKf] = useState<string | null>(null);
   const [key, setKey] = useState(''); const [err, setErr] = useState(''); const [busy, setBusy] = useState(false);
+  async function create() {
+    if (busy || !pw) return;
+    setBusy(true); setErr('');
+    try { await flushSaves(); const k = await api.regenerateRecovery(pw, kf); setKey(k); setPw(''); await commit(d => addAudit(d, 'recovery-regenerated')); }
+    catch (e) { setErr(credentialError(e)); } finally { setBusy(false); }
+  }
   return (
     <div className="sgroup"><h4>Recovery key</h4>
       <Row title="Create a new recovery key" desc="Use this if you lost your old one. The old key stops working.">
@@ -204,14 +215,10 @@ function RecoveryKey() {
       </Row>
       {open && !key && (
         <div className="stack" style={{ padding: '.4rem 0 1rem' }}>
-          <div><label className="label">Confirm with your master password</label><PasswordInput value={pw} onChange={setPw} autoFocus /></div>
+          <div><label className="label">Confirm with your master password</label><PasswordInput value={pw} onChange={setPw} autoFocus onEnter={create} /></div>
           <div className="row"><button className="btn ghost sm" onClick={async () => { const p = await dialogs.openFile('Key file (if your vault uses one)'); if (p) setKf(p); }}><Icon name="file" />{kf ? kf.split(/[\\/]/).pop() : 'Key file (if used)'}</button></div>
           {err && <div className="error-text">{err}</div>}
-          <div><button className="btn primary" disabled={!pw || busy} onClick={async () => {
-            setBusy(true); setErr('');
-            try { await flushSaves(); const k = await api.regenerateRecovery(pw, kf); setKey(k); setPw(''); await commit(d => addAudit(d, 'recovery-regenerated')); }
-            catch (e) { setErr(parseError(e).message); } finally { setBusy(false); }
-          }}>{busy ? <span className="spin" /> : 'Create recovery key'}</button></div>
+          <div><button className="btn primary" disabled={!pw || busy} onClick={create}>{busy ? <span className="spin" /> : 'Create recovery key'}</button></div>
         </div>
       )}
       {key && (<div style={{ padding: '.4rem 0 1rem' }}>
@@ -253,7 +260,14 @@ function Backups() {
 }
 
 function General() {
-  const { config, setConfig, lockNow, toast } = useStore();
+  const { config, setConfig, requestLock, toast } = useStore();
+  async function quit() {
+    await requestLock(true);
+    if (useStore.getState().phase !== 'locked') return; // chose to keep editing
+    await flushLock(); // pending saves land before the process ends
+    await api.clearClipboard().catch(() => {});
+    await api.quit();
+  }
   return (<>
     <div className="sgroup"><h4>Windows</h4>
       <Row title="Start with Windows"><Switch on={config.startWithWindows} onChange={async v => { try { await setAutostart(v); setConfig({ startWithWindows: v }); } catch (e) { toast(parseError(e).message, 'error'); } }} /></Row>
@@ -264,11 +278,11 @@ function General() {
       <Row title="Remember key file location" desc="Saves only where the key file is, never its contents."><Switch on={config.rememberKeyfile} onChange={v => setConfig({ rememberKeyfile: v, keyfiles: v ? config.keyfiles : {} })} /></Row>
     </div>
     <div className="sgroup"><h4>Vaults</h4>
-      <Row title="Switch to another vault" desc="Locks this vault and opens the vault list."><button className="btn ghost sm" onClick={() => lockNow(true)}>Lock & switch</button></Row>
-      <Row title="Quit Vault" desc="Locks, clears the clipboard and closes the app."><button className="btn ghost sm" onClick={() => api.quit()}>Quit</button></Row>
+      <Row title="Switch to another vault" desc="Locks this vault. Then choose “switch” on the lock screen."><button className="btn ghost sm" onClick={() => requestLock(true)}>Lock & switch</button></Row>
+      <Row title="Quit Vesper Vault" desc="Locks, clears the clipboard and closes the app."><button className="btn ghost sm" onClick={quit}>Quit</button></Row>
     </div>
     <div className="sgroup"><h4>About</h4>
-      <p className="help" style={{ lineHeight: 1.7 }}>Vault 1.0 · fully offline. Encryption: Argon2id (64 MiB, 3 passes) + AES-256-GCM. The app has no network permission; your data never leaves this computer.</p>
+      <p className="help" style={{ lineHeight: 1.7 }}>Vesper Vault 1.0 · fully offline. Encryption: Argon2id (64 MiB, 3 passes) + AES-256-GCM. The app has no network permission; your data never leaves this computer.</p>
     </div>
   </>);
 }

@@ -11,6 +11,14 @@ import { GeneratorPanel } from './Generator';
 
 const MIME: Record<string, string> = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', pdf: 'application/pdf', txt: 'text/plain' };
 
+/** For <input type="date">, in local time (toISOString would show the day before east of Greenwich). */
+export function toDateInput(ms?: number) {
+  const d = new Date(ms ?? NaN);
+  if (isNaN(d.getTime())) return '';
+  const p = (n: number, w = 2) => String(n).padStart(w, '0');
+  return `${p(d.getFullYear(), 4)}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
 function FolderOptions({ folders }: { folders: Folder[] }) {
   const out: React.ReactNode[] = [];
   const walk = (parent: string | null, depth: number) => {
@@ -62,7 +70,7 @@ function FieldEditor({ f, onChange, onRemove, onMove, first, last, entries, self
         {gen && <GeneratorPanel style={{ right: 0, top: '3rem' }} onClose={() => setGen(false)} onUse={pw => { onChange({ ...f, value: pw }); setShow(true); setGen(false); }} />}
       </div>
       <div className="tools">
-        {f.kind === 'password' && <button title="Generate password" onClick={() => setGen(!gen)}><Icon name="gen" /></button>}
+        {f.kind === 'password' && <button title="Generate password" onMouseDown={gen ? e => e.stopPropagation() : undefined /* else the panel closes on press and this click reopens it */} onClick={() => setGen(!gen)}><Icon name="gen" /></button>}
         {secret && f.kind !== 'multiline' && <button title={show ? 'Hide' : 'Show'} onClick={() => setShow(!show)}><Icon name={show ? 'eyeoff' : 'eye'} /></button>}
         <button title="Move up" disabled={first} onClick={() => onMove(-1)}><Icon name="up" /></button>
         <button title="Move down" disabled={last} onClick={() => onMove(1)}><Icon name="down" /></button>
@@ -185,7 +193,7 @@ export function EntryEditor() {
         <div className="editor-grid">
           <div><label className="label">Tags</label><TagInput tags={e.tags} onChange={tags => set({ tags })} /></div>
           <div><label className="label">Reminder to change on</label>
-            <input className="input" type="date" value={e.expiresAt ? new Date(e.expiresAt).toISOString().slice(0, 10) : ''} onChange={x => set({ expiresAt: x.target.value ? new Date(x.target.value + 'T00:00:00').getTime() : undefined })} /></div>
+            <input className="input" type="date" max="9999-12-31" value={toDateInput(e.expiresAt)} onChange={x => set({ expiresAt: x.target.value ? new Date(x.target.value + 'T00:00:00').getTime() : undefined })} /></div>
         </div>
 
         <div className="sectlabel">Attachments <span className="faint" style={{ textTransform: 'none', letterSpacing: 0 }}>Encrypted inside the vault · max 25 MB each</span></div>

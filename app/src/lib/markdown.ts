@@ -2,13 +2,16 @@
  *  Supports: # headings, **bold**, *italic*, `code`, - / 1. lists, > quotes, links shown as text. */
 const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 
-function inline(s: string) {
-  return esc(s)
-    .replace(/`([^`]+)`/g, '<code>$1</code>')
+// Lengths are capped so that a long line of unmatched markers cannot freeze the window.
+const format = (s: string) =>
+  esc(s)
     .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
     .replace(/(^|[^*])\*([^*\s][^*]*)\*/g, '$1<em>$2</em>')
-    .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<span class="md-link">$1</span>');
-}
+    .replace(/\[([^[\]]{1,500})\]\([^)]{1,2000}\)/g, '<span class="md-link">$1</span>');
+
+/** Code spans are split off first: their contents are shown exactly as typed. */
+const inline = (s: string) =>
+  s.split(/`([^`]+)`/).map((part, i) => (i % 2 ? `<code>${esc(part)}</code>` : format(part))).join('');
 
 export function renderMarkdown(src: string): string {
   const out: string[] = [];

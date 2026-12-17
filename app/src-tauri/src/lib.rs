@@ -13,6 +13,7 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 use vault::{now_secs, Header, VaultError};
+use zeroize::Zeroizing;
 
 const MAX_KEYFILE: u64 = 64 * 1024 * 1024;
 const MAX_ATTACHMENT: u64 = 25 * 1024 * 1024;
@@ -46,8 +47,13 @@ impl Session {
         *self = Session::default();
     }
     fn absorb_settings(&mut self, payload: &[u8]) {
-        let v: Value = serde_json::from_slice(payload).unwrap_or(Value::Null);
-        let s = &v["settings"];
+        // only "settings" is parsed; the entries are skipped, not copied around in memory
+        #[derive(serde::Deserialize, Default)]
+        struct Payload {
+            #[serde(default)]
+            settings: Value,
+        }
+        let s = serde_json::from_slice::<Payload>(payload).unwrap_or_default().settings;
         self.pin_hash = s["pinHash"].as_str().filter(|x| !x.is_empty()).map(String::from);
         self.hello_enabled = s["helloEnabled"].as_bool().unwrap_or(false);
     }
@@ -68,15 +74,36 @@ impl AppState {
     fn cfg_bool(&self, key: &str, default: bool) -> bool {
         lk(&self.config)[key].as_bool().unwrap_or(default)
     }
-    fn save_config(&self) {
-        let c = lk(&self.config).clone();
-        let _ = std::fs::create_dir_all(&self.data_dir);
-        let _ = std::fs::write(self.data_dir.join("config.json"), serde_json::to_vec_pretty(&c).unwrap_or_default());
+    /// Changes the config and writes it to disk. The lock is held for the write, so parallel
+    /// changes cannot interleave in the file or leave an older version there; temp + rename so a
+    /// crash cannot leave half a file (= all settings and the vault location forgotten).
+    fn update_config(&self, change: impl FnOnce(&mut Value)) -> std::io::Result<()> {
+        let mut c = lk(&self.config);
+        change(&mut c);
+        let b = serde_json::to_vec_pretty(&*c)?;
+        std::fs::create_dir_all(&self.data_dir)?;
+        let (file, tmp) = (self.data_dir.join("config.json"), self.data_dir.join("config.json.tmp"));
+        std::fs::write(&tmp, &b).and_then(|_| std::fs::rename(&tmp, &file)).or_else(|_| {
+            let _ = std::fs::remove_file(&tmp);
+            std::fs::write(&file, &b)
+        })
+    }
+    /// Wipes the session for exit, after letting a vault write that is under way finish.
+    fn wipe_for_exit(&self) {
+        let _io = lk(&self.io);
+        lk(&self.session).clear();
+    }
+    /// Runs `f` on the session if it still holds the key for `path` (it may have been fully
+    /// locked while the vault file was being written).
+    fn if_still_open(&self, path: &Path, f: impl FnOnce(&mut Session)) {
+        let mut s = lk(&self.session);
+        if s.dek.is_some() && s.path.as_deref() == Some(path) {
+            f(&mut s);
+        }
     }
     fn remember_vault(&self, path: &Path) {
         let p = path.to_string_lossy().to_string();
-        {
-            let mut c = lk(&self.config);
+        let _ = self.update_config(|c| {
             if !c.is_object() {
                 *c = json!({});
             }
@@ -86,8 +113,7 @@ impl AppState {
             recent.truncate(8);
             c["recentVaults"] = json!(recent);
             c["lastVault"] = json!(p);
-        }
-        self.save_config();
+        });
     }
     fn lockout(&self) -> security::Lockout {
         lk(&self.tracker).current(now_secs(), Instant::now())
@@ -115,6 +141,13 @@ fn checked_write_target(path: &str, protected: &[PathBuf]) -> R<PathBuf> {
     if ns.contains(':') || ns.ends_with('.') || ns.ends_with(' ') {
         return Err("Invalid file name".into());
     }
+    // canonicalize returns a \\?\ path, where "NUL.txt" would become a real file that Explorer
+    // and most programs cannot open or delete
+    let base = ns.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let port = base.strip_prefix("COM").or_else(|| base.strip_prefix("LPT"));
+    if cfg!(windows) && (["CON", "PRN", "AUX", "NUL"].contains(&base.as_str()) || port.is_some_and(|n| n.len() == 1 && n.as_bytes()[0].is_ascii_digit())) {
+        return Err("That file name is reserved by Windows".into());
+    }
     let parent = match p.parent() {
         Some(x) if !x.as_os_str().is_empty() => x.to_path_buf(),
         _ => PathBuf::from("."),
@@ -123,6 +156,9 @@ fn checked_write_target(path: &str, protected: &[PathBuf]) -> R<PathBuf> {
     let full = full.canonicalize().unwrap_or(full);
     let fold = |p: &Path| PathBuf::from(if cfg!(windows) { p.to_string_lossy().to_lowercase() } else { p.to_string_lossy().into_owned() });
     let full_f = fold(&full);
+    // Names alone are not enough: \\localhost\C$\... and hard links reach the same file under an
+    // unrelated path, so the file and every folder above it are also compared by identity.
+    let ids: Vec<_> = full.ancestors().filter_map(platform::file_id).collect();
     for prot in protected {
         // a protected path that does not exist yet (e.g. the backups folder) is resolved like
         // the target, canonical parent + name, so both use the same \\?\ prefix and casing
@@ -130,8 +166,9 @@ fn checked_write_target(path: &str, protected: &[PathBuf]) -> R<PathBuf> {
             (Some(par), Some(n)) => par.join(n),
             _ => prot.clone(),
         });
+        let same_file = platform::file_id(&prot).is_some_and(|id| ids.contains(&id));
         let prot = fold(&prot);
-        if full_f == prot || full_f.starts_with(&prot) {
+        if same_file || full_f == prot || full_f.starts_with(&prot) {
             return Err("That location is reserved for the vault and cannot be written to".into());
         }
     }
@@ -150,11 +187,15 @@ fn err<E: std::fmt::Display>(e: E) -> String {
 }
 
 fn read_capped(path: &str, cap: u64, what: &str) -> R<Vec<u8>> {
-    let meta = std::fs::metadata(path).map_err(|_| format!("Could not open the {what}"))?;
-    if meta.len() > cap {
+    use std::io::Read;
+    let f = std::fs::File::open(path).map_err(|_| format!("Could not open the {what}"))?;
+    // the cap applies to what is actually read: pipes, devices and growing files report any size
+    let mut b = Vec::with_capacity(f.metadata().map(|m| m.len().min(cap) as usize).unwrap_or(0));
+    f.take(cap + 1).read_to_end(&mut b).map_err(|_| format!("Could not read the {what}"))?;
+    if b.len() as u64 > cap {
         return Err(format!("The {what} is too large (max {} MB)", cap / 1024 / 1024));
     }
-    std::fs::read(path).map_err(|_| format!("Could not read the {what}"))
+    Ok(b)
 }
 
 fn read_keyfile(p: &Option<String>) -> R<Option<Vec<u8>>> {
@@ -167,28 +208,39 @@ fn read_keyfile(p: &Option<String>) -> R<Option<Vec<u8>>> {
 /// Runs an unlock attempt under the lockout rules. A wrong-credential error counts as a failure.
 /// The tracker mutex is held for the whole attempt, so parallel attempts are serialised and
 /// every failure is counted (previously concurrent calls could overwrite each other's count).
-fn guarded<T>(st: &AppState, attempt: impl FnOnce() -> Result<T, VaultError>) -> R<T> {
+fn guarded<T>(st: &AppState, vault: &Path, attempt: impl FnOnce() -> Result<T, VaultError>) -> R<T> {
     let mut t = lk(&st.tracker);
     let now = now_secs();
     let l = t.current(now, Instant::now());
     if l.is_locked(now) {
         return Err(format!("LOCKED:{}", l.status(now).seconds_left));
     }
+    let target = security::target_key(vault);
     match attempt() {
         Ok(v) => {
-            t.succeed();
+            t.succeed_for(&target);
             Ok(v)
         }
-        Err(e @ (VaultError::WrongCredentials | VaultError::WrongRecoveryKey)) => Err(record_failure(st, &mut t, &e.to_string())),
+        Err(e @ (VaultError::WrongCredentials | VaultError::WrongRecoveryKey)) => Err(record_failure_for(st, &mut t, &target, &e.to_string())),
         Err(e) => Err(e.to_string()),
     }
 }
 
+/// Lockout id of the open vault (PIN and Windows Hello attempts are against that one).
+fn session_target(st: &AppState) -> String {
+    let path = lk(&st.session).path.clone();
+    security::target_key(&path.unwrap_or_default())
+}
+
+fn record_failure(st: &AppState, t: &mut security::Tracker, msg: &str) -> String {
+    record_failure_for(st, t, &session_target(st), msg)
+}
+
 /// Counts one wrong attempt (any method). On lockout the whole session, including a key kept
 /// for PIN/Hello re-unlock, is wiped: the next unlock needs the full password.
-fn record_failure(st: &AppState, t: &mut security::Tracker, msg: &str) -> String {
+fn record_failure_for(st: &AppState, t: &mut security::Tracker, target: &str, msg: &str) -> String {
     let now = now_secs();
-    if t.fail(now, Instant::now()) {
+    if t.fail_for(now, Instant::now(), target) {
         let mut s = lk(&st.session);
         let path = s.path.clone();
         s.clear();
@@ -235,11 +287,13 @@ async fn app_info(st: State<'_, AppState>) -> R<AppInfo> {
 
 #[tauri::command]
 fn set_config(app: AppHandle, st: State<AppState>, config: Value) -> R<()> {
+    if !config.is_object() {
+        return Err("Invalid settings".into());
+    }
     let protect = config["captureProtection"].as_bool().unwrap_or(true);
-    *lk(&st.config) = config;
-    st.save_config();
+    let saved = st.update_config(|c| *c = config);
     apply_capture(&app, protect);
-    Ok(())
+    saved.map_err(|e| format!("Could not save settings: {e}"))
 }
 
 #[tauri::command]
@@ -255,18 +309,58 @@ struct Unlocked {
     path: String,
 }
 
+/// The vault contents must be one JSON object. Checked without building a copy of every password
+/// in memory, and without rejecting text JavaScript can produce (half an emoji is written as a
+/// lone "\ud83d", which a full parse refuses: that would make every later save fail).
+fn check_payload(data: &str) -> Result<(), ()> {
+    if !data.trim_start().starts_with('{') {
+        return Err(());
+    }
+    serde_json::from_str::<serde::de::IgnoredAny>(data).map(|_| ()).map_err(|_| ())
+}
+
+/// Backs up the current vault file and replaces it. The caller holds `io`.
+fn write_vault(st: &AppState, path: &Path, header: &Header, dek: &[u8; 32], payload: &[u8]) -> R<()> {
+    let _ = vault::backup_before_write(path, &vault::backup_dir(path), backup_count(st));
+    vault::write_atomic(path, header, dek, payload).map_err(err)
+}
+
+fn backup_count(st: &AppState) -> usize {
+    lk(&st.config)["backupCount"].as_u64().unwrap_or(10) as usize
+}
+
+/// The file at the open path may have been replaced by a different vault that opens with the same
+/// password. Its key slots must never be combined with the data key we hold: the result could not
+/// be opened by anyone.
+fn require_session_key(st: &AppState, dek: &Key) -> R<()> {
+    match &lk(&st.session).dek {
+        Some(d) if **d == **dek => Ok(()),
+        Some(_) => Err(FOREIGN.into()),
+        None => Err("Vault is locked".into()),
+    }
+}
+
+const FOREIGN: &str = "The file at this location is now a different vault, so it was not changed. Move that file elsewhere, then try again.";
+
 fn payload_string(pt: &[u8]) -> R<String> {
     String::from_utf8(pt.to_vec()).map_err(|_| "Vault contents are not valid".to_string())
 }
 
 #[tauri::command]
 async fn create_vault(st: State<'_, AppState>, path: String, password: String, keyfile: Option<String>, initial: String) -> R<Value> {
+    create_vault_impl(&st, path, password, keyfile, initial)
+}
+
+fn create_vault_impl(st: &AppState, path: String, password: String, keyfile: Option<String>, initial: String) -> R<Value> {
+    let password = Zeroizing::new(password);
     let p = PathBuf::from(&path);
+    // held from the exists check to the session change: a second create or a running save waits
+    let _io = lk(&st.io);
     if p.exists() {
         return Err("A file already exists at that location".into());
     }
     require_password(&password)?;
-    if serde_json::from_str::<Value>(&initial).is_err() {
+    if check_payload(&initial).is_err() {
         return Err("Invalid initial data".into());
     }
     let kf = read_keyfile(&keyfile)?;
@@ -287,12 +381,19 @@ async fn create_vault(st: State<'_, AppState>, path: String, password: String, k
 
 #[tauri::command]
 async fn unlock(st: State<'_, AppState>, path: String, password: String, keyfile: Option<String>) -> R<Unlocked> {
+    unlock_impl(&st, path, password, keyfile)
+}
+
+fn unlock_impl(st: &AppState, path: String, password: String, keyfile: Option<String>) -> R<Unlocked> {
+    let password = Zeroizing::new(password);
     let p = PathBuf::from(&path);
+    // wait for a running save or password change: it must not finish into our new session
+    let _io = lk(&st.io);
     let bytes = std::fs::read(&p).map_err(|_| "Vault file not found".to_string())?;
     vault::read_header(&bytes).map_err(err)?;
     let kf = read_keyfile(&keyfile)?;
-    let before = st.lockout().failed_since_success;
-    let (header, dek, pt) = guarded(&st, || vault::open_with_password(&bytes, &password, kf.as_deref()))?;
+    let before = st.lockout().failed_for(&security::target_key(&p));
+    let (header, dek, pt) = guarded(st, &p, || vault::open_with_password(&bytes, &password, kf.as_deref()))?;
     let data = payload_string(&pt)?;
     {
         let mut s = lk(&st.session);
@@ -310,17 +411,20 @@ async fn unlock(st: State<'_, AppState>, path: String, password: String, keyfile
 /// Opens the vault with the recovery key and immediately sets a new master password.
 #[tauri::command]
 async fn unlock_recovery(st: State<'_, AppState>, path: String, recovery_key: String, new_password: String, new_keyfile: Option<String>) -> R<Unlocked> {
+    unlock_recovery_impl(&st, path, recovery_key, new_password, new_keyfile)
+}
+
+fn unlock_recovery_impl(st: &AppState, path: String, recovery_key: String, new_password: String, new_keyfile: Option<String>) -> R<Unlocked> {
+    let (recovery_key, new_password) = (Zeroizing::new(recovery_key), Zeroizing::new(new_password));
     require_password(&new_password)?;
     let p = PathBuf::from(&path);
+    let _io = lk(&st.io);
     let bytes = std::fs::read(&p).map_err(|_| "Vault file not found".to_string())?;
     vault::read_header(&bytes).map_err(err)?;
     let kf = read_keyfile(&new_keyfile)?;
-    let _io = lk(&st.io);
-    let (header, dek, pt) = guarded(&st, || vault::open_with_recovery(&bytes, &recovery_key))?;
+    let (header, dek, pt) = guarded(st, &p, || vault::open_with_recovery(&bytes, &recovery_key))?;
     let h2 = vault::rewrap_password(&header, &dek, &new_password, kf.as_deref()).map_err(err)?;
-    let keep = lk(&st.config)["backupCount"].as_u64().unwrap_or(10) as usize;
-    let _ = vault::rotate_backup(&p, &vault::backup_dir(&p), keep);
-    vault::write_atomic(&p, &h2, &dek, &pt).map_err(err)?;
+    write_vault(st, &p, &h2, &dek, &pt)?;
     let data = payload_string(&pt)?;
     {
         let mut s = lk(&st.session);
@@ -363,16 +467,21 @@ fn quick_ready(st: &AppState, t: &mut security::Tracker) -> R<()> {
 
 #[tauri::command]
 async fn quick_unlock_pin(st: State<'_, AppState>, pin: String) -> R<Unlocked> {
+    quick_unlock_pin_impl(&st, pin)
+}
+
+fn quick_unlock_pin_impl(st: &AppState, pin: String) -> R<Unlocked> {
+    let pin = Zeroizing::new(pin);
     // tracker held across the check so parallel PIN guesses are serialised and all counted
     let mut t = lk(&st.tracker);
-    quick_ready(&st, &mut t)?;
+    quick_ready(st, &mut t)?;
     let hash = lk(&st.session).pin_hash.clone().ok_or("No PIN is set")?;
     if !crypto::verify_pin(&pin, &hash) {
-        return Err(record_failure(&st, &mut t, "Wrong PIN"));
+        return Err(record_failure(st, &mut t, "Wrong PIN"));
     }
-    t.succeed();
+    t.succeed_for(&session_target(st));
     drop(t);
-    reread(&st)
+    reread(st)
 }
 
 #[tauri::command]
@@ -392,7 +501,10 @@ async fn quick_unlock_hello(app: AppHandle, st: State<'_, AppState>) -> R<Unlock
     }
     // re-check: a lockout or full lock may have happened while the prompt was open
     quick_ready(&st, &mut t)?;
-    t.succeed();
+    if !lk(&st.session).hello_enabled {
+        return Err("Windows Hello is not enabled for this vault".into());
+    }
+    t.succeed_for(&session_target(&st));
     drop(t);
     reread(&st)
 }
@@ -409,6 +521,10 @@ async fn hello_check(app: AppHandle) -> R<bool> {
 /// full=true wipes the key (auto-lock, lockout, quit). full=false keeps it for PIN/Hello re-unlock.
 #[tauri::command]
 fn lock(st: State<AppState>, full: bool) {
+    lock_impl(&st, full)
+}
+
+fn lock_impl(st: &AppState, full: bool) {
     let mut s = lk(&st.session);
     // quick unlock only from a live unlocked session (never resurrected from a locked one)
     if full || !s.unlocked || (s.pin_hash.is_none() && !s.hello_enabled) {
@@ -427,7 +543,8 @@ async fn save(st: State<'_, AppState>, data: String) -> R<()> {
 }
 
 fn save_impl(st: &AppState, data: String) -> R<()> {
-    if serde_json::from_str::<Value>(&data).is_err() {
+    let data = Zeroizing::new(data);
+    if check_payload(&data).is_err() {
         return Err("Refusing to save invalid data".into());
     }
     let _io = lk(&st.io);
@@ -438,17 +555,17 @@ fn save_impl(st: &AppState, data: String) -> R<()> {
         }
         (s.path.clone().ok_or("No vault open")?, s.header.clone().ok_or("No vault open")?, s.dek.clone().ok_or("No vault open")?)
     };
-    let (keep, extra) = {
-        let c = lk(&st.config);
-        (c["backupCount"].as_u64().unwrap_or(10) as usize, c["backupFolder"].as_str().filter(|s| !s.is_empty()).map(PathBuf::from))
-    };
-    let _ = vault::rotate_backup(&path, &vault::backup_dir(&path), keep);
-    vault::write_atomic(&path, &header, &dek, data.as_bytes()).map_err(err)?;
+    // a missing, damaged or older file is saved over; somebody else's vault is not
+    if std::fs::read(&path).is_ok_and(|b| vault::is_foreign(&b, &header, &dek)) {
+        return Err(FOREIGN.into());
+    }
+    let extra = lk(&st.config)["backupFolder"].as_str().filter(|s| !s.is_empty()).map(PathBuf::from);
+    write_vault(st, &path, &header, &dek, data.as_bytes())?;
     if let Some(dir) = extra {
         // second copy (e.g. a USB drive). Failure here must not fail the save.
-        let _ = vault::rotate_backup(&path, &dir, keep);
+        let _ = vault::rotate_backup(&path, &dir, backup_count(st));
     }
-    lk(&st.session).absorb_settings(data.as_bytes());
+    st.if_still_open(&path, |s| s.absorb_settings(data.as_bytes()));
     Ok(())
 }
 
@@ -465,9 +582,15 @@ fn current(st: &AppState) -> R<(PathBuf, Vec<u8>)> {
 
 #[tauri::command]
 async fn verify_master(st: State<'_, AppState>, password: String, keyfile: Option<String>) -> R<bool> {
-    let (_, bytes) = current(&st)?;
+    verify_master_impl(&st, password, keyfile)
+}
+
+fn verify_master_impl(st: &AppState, password: String, keyfile: Option<String>) -> R<bool> {
+    let password = Zeroizing::new(password);
+    let (path, bytes) = current(st)?;
     let kf = read_keyfile(&keyfile)?;
-    guarded(&st, || vault::open_with_password(&bytes, &password, kf.as_deref()).map(|_| ()))?;
+    let (_, dek, _) = guarded(st, &path, || vault::open_with_password(&bytes, &password, kf.as_deref()))?;
+    require_session_key(st, &dek)?;
     Ok(true)
 }
 
@@ -477,31 +600,35 @@ async fn change_password(st: State<'_, AppState>, current_password: String, curr
 }
 
 fn change_password_impl(st: &AppState, current_password: String, current_keyfile: Option<String>, new_password: String, new_keyfile: Option<String>) -> R<()> {
+    let (current_password, new_password) = (Zeroizing::new(current_password), Zeroizing::new(new_password));
     require_password(&new_password)?;
     let _io = lk(&st.io);
     let (path, bytes) = current(st)?;
     let ckf = read_keyfile(&current_keyfile)?;
     let nkf = read_keyfile(&new_keyfile)?;
-    let (header, dek, pt) = guarded(st, || vault::open_with_password(&bytes, &current_password, ckf.as_deref()))?;
+    let (header, dek, pt) = guarded(st, &path, || vault::open_with_password(&bytes, &current_password, ckf.as_deref()))?;
+    require_session_key(st, &dek)?;
     let h2 = vault::rewrap_password(&header, &dek, &new_password, nkf.as_deref()).map_err(err)?;
-    let keep = lk(&st.config)["backupCount"].as_u64().unwrap_or(10) as usize;
-    let _ = vault::rotate_backup(&path, &vault::backup_dir(&path), keep);
-    vault::write_atomic(&path, &h2, &dek, &pt).map_err(err)?;
-    lk(&st.session).header = Some(h2);
+    write_vault(st, &path, &h2, &dek, &pt)?;
+    st.if_still_open(&path, |s| s.header = Some(h2));
     Ok(())
 }
 
 #[tauri::command]
 async fn regenerate_recovery(st: State<'_, AppState>, password: String, keyfile: Option<String>) -> R<String> {
+    regenerate_recovery_impl(&st, password, keyfile)
+}
+
+fn regenerate_recovery_impl(st: &AppState, password: String, keyfile: Option<String>) -> R<String> {
+    let password = Zeroizing::new(password);
     let _io = lk(&st.io);
-    let (path, bytes) = current(&st)?;
+    let (path, bytes) = current(st)?;
     let kf = read_keyfile(&keyfile)?;
-    let (header, dek, pt) = guarded(&st, || vault::open_with_password(&bytes, &password, kf.as_deref()))?;
+    let (header, dek, pt) = guarded(st, &path, || vault::open_with_password(&bytes, &password, kf.as_deref()))?;
+    require_session_key(st, &dek)?;
     let (h2, key) = vault::rewrap_recovery(&header, &dek).map_err(err)?;
-    let keep = lk(&st.config)["backupCount"].as_u64().unwrap_or(10) as usize;
-    let _ = vault::rotate_backup(&path, &vault::backup_dir(&path), keep);
-    vault::write_atomic(&path, &h2, &dek, &pt).map_err(err)?;
-    lk(&st.session).header = Some(h2);
+    write_vault(st, &path, &h2, &dek, &pt)?;
+    st.if_still_open(&path, |s| s.header = Some(h2));
     Ok(key)
 }
 
@@ -537,11 +664,17 @@ fn generate_keyfile(st: State<AppState>, path: String) -> R<()> {
 
 #[tauri::command]
 fn copy_secret(text: String, clear_after: u64) -> R<()> {
-    let seq = platform::copy_secret(&text)?;
+    let seq = platform::copy_secret(&Zeroizing::new(text))?;
     if clear_after > 0 {
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(clear_after));
-            platform::clear_if_unchanged(seq);
+            // another program may be holding the clipboard open: keep trying for a minute
+            for _ in 0..60 {
+                if platform::clear_if_unchanged(seq) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
         });
     }
     Ok(())
@@ -622,8 +755,15 @@ fn backups_info(st: State<AppState>) -> R<Value> {
 
 #[tauri::command]
 fn quit_app(app: AppHandle, st: State<AppState>) {
-    lk(&st.session).clear();
+    prepare_exit(&st);
     app.exit(0);
+}
+
+/// Every way out of the app: the clear-clipboard timer dies with the process, so a copied
+/// password has to be removed now or it would stay on the clipboard for good.
+fn prepare_exit(st: &AppState) {
+    st.wipe_for_exit();
+    platform::clear_clipboard_now();
 }
 
 fn main_hwnd(app: &AppHandle) -> Option<isize> {
@@ -699,13 +839,13 @@ pub fn run() {
                 }
             }
 
-            let show = MenuItem::with_id(app, "show", "Open Vault", true, None::<&str>)?;
+            let show = MenuItem::with_id(app, "show", "Open Vesper Vault", true, None::<&str>)?;
             let lock_i = MenuItem::with_id(app, "lock", "Lock now", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show, &lock_i, &quit])?;
             TrayIconBuilder::with_id("tray")
                 .icon(app.default_window_icon().cloned().expect("icon"))
-                .tooltip("Vault")
+                .tooltip("Vesper Vault")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, e| match e.id.as_ref() {
@@ -715,9 +855,8 @@ pub fn run() {
                     }
                     "quit" => {
                         if let Some(st) = app.try_state::<AppState>() {
-                            lk(&st.session).clear();
+                            prepare_exit(&st);
                         }
-                        platform::clear_clipboard_now();
                         app.exit(0);
                     }
                     _ => {}
@@ -742,7 +881,7 @@ pub fn run() {
                         let _ = app.emit("window-hidden", ());
                         return;
                     }
-                    lk(&st.session).clear();
+                    prepare_exit(&st);
                 }
             }
         })
@@ -777,6 +916,9 @@ pub fn run() {
         .run(tauri::generate_context!())
         .expect("error while running Vault");
 }
+
+#[cfg(test)]
+mod hard_tests;
 
 #[cfg(test)]
 mod tests {
@@ -850,7 +992,7 @@ mod tests {
         let hs: Vec<_> = (0..10)
             .map(|_| {
                 let st = st.clone();
-                std::thread::spawn(move || guarded::<()>(&st, || Err(VaultError::WrongCredentials)))
+                std::thread::spawn(move || guarded::<()>(&st, Path::new("v"), || Err(VaultError::WrongCredentials)))
             })
             .collect();
         for h in hs {
@@ -858,11 +1000,11 @@ mod tests {
         }
         assert_eq!(st.lockout().failures, 10);
         for _ in 0..5 {
-            let _ = guarded::<()>(&st, || Err(VaultError::WrongRecoveryKey));
+            let _ = guarded::<()>(&st, Path::new("v"), || Err(VaultError::WrongRecoveryKey));
         }
         // locked: even a "correct" attempt is refused without running
         let mut ran = false;
-        let r = guarded(&st, || {
+        let r = guarded(&st, Path::new("v"), || {
             ran = true;
             Ok(())
         });
@@ -871,7 +1013,7 @@ mod tests {
         // non-credential errors (corrupt file) are not counted
         let d2 = tempfile::tempdir().unwrap();
         let st2 = AppState { session: Mutex::new(Session::default()), config: Mutex::new(json!({})), data_dir: d2.path().into(), tracker: Mutex::new(security::Tracker::new(d2.path())), io: Mutex::new(()) };
-        let _ = guarded::<()>(&st2, || Err(VaultError::Corrupt));
+        let _ = guarded::<()>(&st2, Path::new("v"), || Err(VaultError::Corrupt));
         assert_eq!(st2.lockout().failures, 0);
     }
 

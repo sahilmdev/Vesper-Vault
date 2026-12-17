@@ -5,6 +5,7 @@ import { mergeConfig, FOLDER_COLORS } from './lib/defaults';
 import { addAudit, descendantIds, normalize, withHistory } from './lib/vaultOps';
 import { uid } from './lib/random';
 import { fieldsFor } from './lib/templates';
+import { clearStrengthCache } from './lib/strength';
 
 export type Phase = 'boot' | 'setup' | 'locked' | 'unlocked';
 export type View =
@@ -54,14 +55,23 @@ interface State {
   lastActivity: number;
   revealAll: boolean;
   noticeAfterUnlock: string | null;
+  /** true while the newest data exists only in memory because the last save failed */
+  unsaved: boolean;
+  /** why the last save failed */
+  saveError: string;
 
   boot(): Promise<void>;
   refreshInfo(): Promise<AppInfo>;
   setConfig(patch: Partial<AppConfig>): Promise<void>;
   opened(dataJson: string, path: string, failedSince?: number): void;
+  /** Locks at once, discarding unsaved edits (auto-lock, Windows lock, tray). */
   lockNow(full: boolean): Promise<void>;
-  commit(fn: (d: VaultData) => VaultData): Promise<void>;
-  setView(v: View): void;
+  /** Lock chosen by the user inside the window: asks first if something would be lost. */
+  requestLock(full: boolean): Promise<void>;
+  /** Resolves to true only if the change really reached the vault file. */
+  commit(fn: (d: VaultData) => VaultData): Promise<boolean>;
+  /** Resolves to false if the user chose to keep editing. */
+  setView(v: View): Promise<boolean>;
   select(id: string | null): void;
   toggleMulti(id: string, range?: boolean, visible?: string[]): void;
   clearMulti(): void;
@@ -75,6 +85,7 @@ interface State {
   restore(ids: string[]): Promise<void>;
   destroy(ids: string[]): Promise<void>;
   toggleFavorite(id: string): Promise<void>;
+  setFavorite(ids: string[], on: boolean): Promise<void>;
   moveEntries(ids: string[], folderId: string | null): Promise<void>;
   touch(id: string): void;
   saveFolder(f: Partial<Folder> & { name: string; parentId: string | null }): Promise<void>;
@@ -85,13 +96,25 @@ interface State {
   toast(text: string, kind?: Toast['kind'], seconds?: number): void;
   dismissToast(id: string): void;
   confirm(o: Omit<ConfirmReq, 'resolve'>): Promise<boolean>;
+  /** Text for a wrong master password typed inside the open vault. If it caused a lockout the backend
+   *  has already wiped the key, so the window must lock too: nothing could be saved any more. */
+  credentialError(e: unknown): string;
   activity(): void;
+  /** Auto-locks if the idle limit has passed. */
+  checkIdle(): void;
   copy(text: string, label: string, entryId?: string): Promise<void>;
 }
 
 let saveChain: Promise<void> = Promise.resolve();
 /** Resolves once every queued save has finished (use before operations that rewrite the vault file). */
 export const flushSaves = () => saveChain.catch(() => {});
+
+let locking: Promise<void> = Promise.resolve();
+/** Resolves once a lock in progress has reached the backend. Unlocking before that would let the
+ *  late "lock" call wipe the new session while the UI shows the vault as open. */
+export const flushLock = () => locking;
+
+const idleExpired = (s: State) => s.phase === 'unlocked' && s.config.autoLockMinutes > 0 && Date.now() - s.lastActivity > s.config.autoLockMinutes * 60000;
 
 export const useStore = create<State>((set, get) => ({
   phase: 'boot',
@@ -113,6 +136,8 @@ export const useStore = create<State>((set, get) => ({
   lastActivity: Date.now(),
   revealAll: false,
   noticeAfterUnlock: null,
+  unsaved: false,
+  saveError: '',
 
   async boot() {
     const info = await get().refreshInfo();
@@ -136,9 +161,9 @@ export const useStore = create<State>((set, get) => ({
 
   opened(dataJson, path, failedSince = 0) {
     let data: VaultData;
-    try { data = normalize(JSON.parse(dataJson)); } catch { get().toast('Vault data could not be read', 'error'); return; }
+    try { data = normalize(JSON.parse(dataJson)); } catch { get().toast('Vault data could not be read', 'error'); api.lock(true).catch(() => {}); return; }
     const notice = failedSince > 0 ? `${failedSince} wrong unlock attempt${failedSince === 1 ? '' : 's'} since you last opened the vault.` : null;
-    set({ data, phase: 'unlocked', vaultPath: path || get().vaultPath, lastActivity: Date.now(), selectedId: null, multi: [], editing: null, editDirty: false, modal: null, revealAll: false, search: '', noticeAfterUnlock: notice, view: { kind: 'all' } });
+    set({ data, phase: 'unlocked', vaultPath: path || get().vaultPath, lastActivity: Date.now(), selectedId: null, multi: [], editing: null, editDirty: false, modal: null, revealAll: false, search: '', noticeAfterUnlock: notice, unsaved: false, view: { kind: 'all' } });
     get().commit(d => addAudit(d, 'unlock', failedSince ? `${failedSince} failed attempts before` : undefined));
     // remember this vault so it reopens on next start and shows in the vault picker
     const p = get().vaultPath, cfg = get().config;
@@ -147,30 +172,57 @@ export const useStore = create<State>((set, get) => ({
     }
   },
 
-  async lockNow(full) {
-    if (get().phase !== 'unlocked') return;
-    const hadUnsaved = !!get().editing;
+  async requestLock(full) {
+    const s = get();
+    if ((s.editing && s.editDirty) || s.unsaved) {
+      const ok = await s.confirm({ title: 'Lock without saving?', body: s.unsaved ? 'Your latest changes could not be saved to the vault file. They will be lost if saving fails again.' : 'You have edits in this entry that have not been saved.', confirmLabel: 'Lock anyway', danger: true });
+      if (!ok) return;
+    }
+    await get().lockNow(full);
+  },
+
+  lockNow(full) {
+    if (get().phase !== 'unlocked') return locking;
+    const hadUnsaved = !!get().editing && get().editDirty;
+    const last = get().data;
     // a pending confirm dialog may describe an entry: dismiss it (resolves as "cancel")
     get().confirmReq?.resolve(false);
     // wipe decrypted data from UI memory first
-    set({ data: null, editing: null, editDirty: false, modal: null, confirmReq: null, selectedId: null, multi: [], search: '', revealAll: false, noticeAfterUnlock: null, phase: 'locked' });
+    set({ data: null, editing: null, editDirty: false, modal: null, confirmReq: null, selectedId: null, multi: [], search: '', view: { kind: 'all' }, toasts: get().toasts.filter(t => t.kind === 'error'), revealAll: false, noticeAfterUnlock: null, phase: 'locked' });
+    clearStrengthCache(); // its keys are the vault's passwords
     if (hadUnsaved) get().toast('Vault locked. Unsaved edits were discarded.', 'error');
-    await saveChain.catch(() => {});
-    try { await api.lock(full); } catch { /* ignore */ }
-    try { await get().refreshInfo(); } catch { /* lock screen works without fresh info */ }
+    return (locking = (async () => {
+      await flushSaves();
+      if (get().unsaved) {
+        // last chance: after the lock the key is gone and the newest changes with it
+        try { await api.save(JSON.stringify(last)); }
+        catch (e) { get().toast('Vault locked, but your last changes could not be saved: ' + parseError(e).message, 'error'); }
+        set({ unsaved: false });
+      }
+      try { await api.lock(full); } catch { /* ignore */ }
+      try { await get().refreshInfo(); } catch { /* lock screen works without fresh info */ }
+    })());
   },
 
   async commit(fn) {
     const cur = get().data;
-    if (!cur) return;
+    if (!cur) return false;
     const next = fn(cur);
     set({ data: next });
     const json = JSON.stringify(next);
-    saveChain = saveChain.then(() => api.save(json)).catch(e => { get().toast('Could not save: ' + parseError(e).message, 'error'); });
-    return saveChain;
+    const attempt = flushSaves().then(() => api.save(json)).then(
+      () => { set({ unsaved: false }); return true; },
+      e => { set({ unsaved: true, saveError: parseError(e).message }); return false; }, // App shows this until a save works
+    );
+    saveChain = attempt.then(() => {});
+    return attempt;
   },
 
-  setView(view) { leaveEdit(get).then(ok => { if (ok) set({ view, selectedId: null, multi: [], search: '', editing: null, editDirty: false }); }); },
+  async setView(view) {
+    const ok = await leaveEdit(get);
+    if (ok) set({ view, selectedId: null, multi: [], search: '', editing: null, editDirty: false });
+    return ok;
+  },
   select(id) { if (get().editing && get().selectedId === id) return; leaveEdit(get).then(ok => { if (ok) set({ selectedId: id, multi: [], editing: null, editDirty: false }); }); },
   toggleMulti(id, range, visible) {
     const { multi, selectedId } = get();
@@ -206,38 +258,51 @@ export const useStore = create<State>((set, get) => ({
   },
   cancelEdit() { set({ editing: null, editDirty: false }); },
   async saveEdit(e) {
-    const isNew = get().editingIsNew;
-    const now = Date.now();
-    const clean: Entry = { ...e, title: e.title.trim(), updatedAt: now };
-    await get().commit(d => {
-      if (isNew) return { ...d, entries: [...d.entries, clean] };
+    const { editingIsNew: isNew, editing: opened } = get();
+    if (opened?.id !== e.id) return; // second click of a double-click, or the vault locked meanwhile
+    const saving = get().commit(d => {
+      const folderOk = (id: string | null) => (d.folders.some(f => f.id === id) ? id : null); // deleted while editing
+      const clean: Entry = { ...e, title: e.title.trim(), updatedAt: Date.now(), folderId: folderOk(e.folderId) };
+      const cur = d.entries.find(x => x.id === e.id);
+      if (!cur) return { ...d, entries: [...d.entries, clean] };
+      // moved, starred or used from the list while the editor was open: keep that unless changed here too
+      if (e.folderId === opened.folderId) clean.folderId = folderOk(cur.folderId);
+      if (e.favorite === opened.favorite) clean.favorite = cur.favorite;
+      clean.lastUsedAt = cur.lastUsedAt;
       return { ...d, entries: d.entries.map(x => (x.id === e.id ? withHistory(x, clean) : x)) };
     });
-    set({ editing: null, editDirty: false, selectedId: clean.id });
-    get().toast(isNew ? 'Entry created' : 'Changes saved');
+    // Close the editor now, not after the (possibly slow) write: by then another one may be open.
+    set({ editing: null, editDirty: false, selectedId: e.id });
+    if (await saving) get().toast(isNew ? 'Entry created' : 'Changes saved');
   },
 
   async trash(ids) {
     const now = Date.now();
-    await get().commit(d => ({ ...d, entries: d.entries.map(e => (ids.includes(e.id) ? { ...e, deletedAt: now } : e)) }));
+    const saving = get().commit(d => ({ ...d, entries: d.entries.map(e => (ids.includes(e.id) ? { ...e, deletedAt: now } : e)) }));
     set({ selectedId: null, multi: [] });
-    get().toast(ids.length === 1 ? 'Moved to Trash' : `${ids.length} entries moved to Trash`);
+    if (await saving) get().toast(ids.length === 1 ? 'Moved to Trash' : `${ids.length} entries moved to Trash`);
   },
   async restore(ids) {
-    await get().commit(d => ({ ...d, entries: d.entries.map(e => (ids.includes(e.id) ? { ...e, deletedAt: undefined, folderId: d.folders.some(f => f.id === e.folderId) ? e.folderId : null } : e)) }));
+    const saving = get().commit(d => ({ ...d, entries: d.entries.map(e => (ids.includes(e.id) ? { ...e, deletedAt: undefined, folderId: d.folders.some(f => f.id === e.folderId) ? e.folderId : null } : e)) }));
     set({ selectedId: null, multi: [] });
-    get().toast('Restored');
+    if (await saving) get().toast('Restored');
   },
   async destroy(ids) {
-    await get().commit(d => ({ ...d, entries: d.entries.filter(e => !ids.includes(e.id)) }));
+    // only entries already in the Trash can be erased, whatever list the ids came from
+    const saving = get().commit(d => ({ ...d, entries: d.entries.filter(e => !(e.deletedAt && ids.includes(e.id))) }));
     set({ selectedId: null, multi: [] });
+    await saving;
   },
   async toggleFavorite(id) {
     await get().commit(d => ({ ...d, entries: d.entries.map(e => (e.id === id ? { ...e, favorite: !e.favorite } : e)) }));
   },
+  async setFavorite(ids, on) {
+    await get().commit(d => ({ ...d, entries: d.entries.map(e => (ids.includes(e.id) ? { ...e, favorite: on } : e)) }));
+  },
   async moveEntries(ids, folderId) {
-    await get().commit(d => ({ ...d, entries: d.entries.map(e => (ids.includes(e.id) ? { ...e, folderId, updatedAt: Date.now() } : e)) }));
+    const saving = get().commit(d => ({ ...d, entries: d.entries.map(e => (ids.includes(e.id) ? { ...e, folderId, updatedAt: Date.now() } : e)) }));
     set({ multi: [] });
+    await saving;
   },
   touch(id) {
     // last-used is cosmetic; saved with the next change rather than writing the file on every copy
@@ -263,20 +328,21 @@ export const useStore = create<State>((set, get) => ({
     if (!d) return;
     const ids = descendantIds(d.folders, id);
     const now = Date.now();
-    await get().commit(d => ({
+    const v = get().view;
+    const saving = get().commit(d => ({
       ...d,
       folders: d.folders.filter(f => !ids.has(f.id)),
       entries: d.entries.map(e => (e.folderId && ids.has(e.folderId) ? { ...e, folderId: null, deletedAt: e.deletedAt ?? now } : e)),
     }));
-    const v = get().view;
     if (v.kind === 'folder' && ids.has(v.id)) set({ view: { kind: 'all' } });
+    await saving;
   },
 
   openModal(modal) { set({ modal }); },
   closeModal() { set({ modal: null }); },
   toast(text, kind = 'info', seconds) {
     const id = uid();
-    set({ toasts: [...get().toasts.filter(t => !(kind === 'copy' && t.kind === 'copy')), { id, text, kind, seconds }] });
+    set({ toasts: [...get().toasts.filter(t => !(kind === 'copy' && t.kind === 'copy') && !(t.text === text && t.kind === kind)), { id, text, kind, seconds }] });
     setTimeout(() => get().dismissToast(id), kind === 'error' ? 6000 : kind === 'copy' ? 3500 : 2600);
   },
   dismissToast(id) { set({ toasts: get().toasts.filter(t => t.id !== id) }); },
@@ -284,7 +350,21 @@ export const useStore = create<State>((set, get) => ({
     get().confirmReq?.resolve(false); // never orphan an earlier pending confirm
     return new Promise(resolve => set({ confirmReq: { ...o, resolve: (ok: boolean) => { set({ confirmReq: null }); resolve(ok); } } }));
   },
-  activity() { set({ lastActivity: Date.now() }); },
+  credentialError(e) {
+    const p = parseError(e);
+    if (p.lockedSeconds) {
+      get().lockNow(true);
+      get().toast('Too many wrong attempts. The vault was locked.', 'error');
+    }
+    return p.attemptsLeft !== undefined ? `${p.message}. ${p.attemptsLeft} attempt${p.attemptsLeft === 1 ? '' : 's'} left.` : p.message;
+  },
+  activity() {
+    // Timers are paused during sleep and throttled in a hidden window, so the first mouse move after a
+    // long absence can arrive before the auto-lock timer: it must lock, not restart the countdown.
+    if (idleExpired(get())) { get().lockNow(true); get().toast('Locked after inactivity'); return; }
+    set({ lastActivity: Date.now() });
+  },
+  checkIdle() { if (idleExpired(get())) get().activity(); },
   async copy(text, label, entryId) {
     const secs = get().config.clipboardClearSeconds;
     try {
