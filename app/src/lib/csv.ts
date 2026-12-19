@@ -28,13 +28,14 @@ export function parseCSV(text: string, delim = ','): string[][] {
 /** Removes the apostrophe toCSV puts in front of formula-like values. */
 export const unguard = (s: string) => s.replace(/^'(?='*[=+\-@\t\r])/, '');
 
-export function toCSV(rows: string[][]): string {
+/** guard = false writes every value exactly as it is, for programs that do not run formulas. */
+export function toCSV(rows: string[][], guard = true): string {
   const esc = (v: string) => {
     let s = v ?? '';
     // Stop spreadsheet apps from executing cell contents as formulas. Values that already look
     // guarded get one more apostrophe, so unguard() always gives back exactly the original.
-    if (/^'*[=+\-@\t\r]/.test(s)) s = "'" + s;
-    return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    if (guard && /^'*[=+\-@\t\r]/.test(s)) s = "'" + s;
+    return /[",\n\r]|^\s|\s$/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
   };
   return rows.map(r => r.map(esc).join(',')).join('\r\n') + '\r\n';
 }

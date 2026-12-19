@@ -16,13 +16,14 @@ const inline = (s: string) =>
 export function renderMarkdown(src: string): string {
   const out: string[] = [];
   let list: 'ul' | 'ol' | null = null;
+  let n = 0; // number of the last item in the open numbered list
   const close = () => { if (list) { out.push(`</${list}>`); list = null; } };
   for (const raw of src.split(/\r?\n/)) {
     const line = raw.trimEnd();
     let m: RegExpMatchArray | null;
     if ((m = line.match(/^(#{1,3})\s+(.*)$/))) { close(); out.push(`<h${m[1].length + 3}>${inline(m[2])}</h${m[1].length + 3}>`); }
     else if ((m = line.match(/^\s*[-*]\s+(.*)$/))) { if (list !== 'ul') { close(); out.push('<ul>'); list = 'ul'; } out.push(`<li>${inline(m[1])}</li>`); }
-    else if ((m = line.match(/^\s*\d+[.)]\s+(.*)$/))) { if (list !== 'ol') { close(); out.push('<ol>'); list = 'ol'; } out.push(`<li>${inline(m[1])}</li>`); }
+    else if ((m = line.match(/^\s*(\d+)[.)]\s+(.*)$/)) && (m[1] === '1' || (list === 'ol' && m[1] === String(n + 1)))) { if (list !== 'ol') { close(); out.push('<ol>'); list = 'ol'; n = 0; } n++; out.push(`<li>${inline(m[2])}</li>`); } // any other number would be shown renumbered, so it stays plain text
     else if ((m = line.match(/^>\s?(.*)$/))) { close(); out.push(`<blockquote>${inline(m[1])}</blockquote>`); }
     else if (!line.trim()) { close(); out.push('<div class="md-gap"></div>'); }
     else { close(); out.push(`<p>${inline(line)}</p>`); }

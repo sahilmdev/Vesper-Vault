@@ -37,11 +37,14 @@ export const api = {
   quickUnlockHello: () => call<UnlockResult>('quick_unlock_hello'),
   helloCheck: () => call<boolean>('hello_check'),
   lock: (full: boolean) => call<void>('lock', { full }),
-  save: (data: string) => call<void>('save', { data }),
+  /** Resolves to a message if the vault was saved but its backups have a problem. */
+  save: (data: string) => call<string | null>('save', { data }),
   verifyMaster: (password: string, keyfile: string | null) => call<boolean>('verify_master', { password, keyfile }),
   changePassword: (currentPassword: string, currentKeyfile: string | null, newPassword: string, newKeyfile: string | null) =>
     call<void>('change_password', { currentPassword, currentKeyfile, newPassword, newKeyfile }),
   regenerateRecovery: (password: string, keyfile: string | null) => call<string>('regenerate_recovery', { password, keyfile }),
+  /** Puts the key from regenerateRecovery in force; until then the old one keeps working. */
+  confirmRecovery: (key: string) => call<void>('confirm_recovery', { key }),
   vaultMeta: () => call<{ path: string; keyfile: boolean; created: number; size: number; backupDir: string }>('vault_meta'),
   hashPin: (pin: string) => call<string>('hash_pin', { pin }),
   generateKeyfile: (path: string) => call<void>('generate_keyfile', { path }),

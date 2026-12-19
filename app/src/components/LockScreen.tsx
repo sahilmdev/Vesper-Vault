@@ -83,7 +83,7 @@ export function LockScreen() {
 
   async function hello() {
     setBusy(true); setMsg(null);
-    try { await flushLock(); const r = await api.quickUnlockHello(); opened(r.data, r.path); }
+    try { await flushLock(); const r = await api.quickUnlockHello(); opened(r.data, r.path, r.failedSinceSuccess); }
     catch (err) { handleError(err); }
     finally { setBusy(false); }
   }
@@ -122,7 +122,7 @@ export function LockScreen() {
       ) : mode === 'pin' && quickPin ? (
         <PinEntry busy={busy} onSubmit={async pin => {
           setBusy(true); setMsg(null);
-          try { await flushLock(); const r = await api.quickUnlockPin(pin); opened(r.data, r.path); }
+          try { await flushLock(); const r = await api.quickUnlockPin(pin); opened(r.data, r.path, r.failedSinceSuccess); }
           catch (err) { handleError(err); }
           finally { setBusy(false); }
         }} formRef={formRef} inputRef={inputRef} />

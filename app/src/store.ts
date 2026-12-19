@@ -59,6 +59,10 @@ interface State {
   unsaved: boolean;
   /** why the last save failed */
   saveError: string;
+  /** what is wrong with the backups since the last save ('' = nothing) */
+  backupError: string;
+  /** the user closed the warning; it comes back if the problem changes */
+  backupErrorHidden: boolean;
 
   boot(): Promise<void>;
   refreshInfo(): Promise<AppInfo>;
@@ -86,7 +90,8 @@ interface State {
   destroy(ids: string[]): Promise<void>;
   toggleFavorite(id: string): Promise<void>;
   setFavorite(ids: string[], on: boolean): Promise<void>;
-  moveEntries(ids: string[], folderId: string | null): Promise<void>;
+  /** Resolves to true once the move is saved. */
+  moveEntries(ids: string[], folderId: string | null): Promise<boolean>;
   touch(id: string): void;
   saveFolder(f: Partial<Folder> & { name: string; parentId: string | null }): Promise<void>;
   moveFolder(id: string, parentId: string | null): Promise<void>;
@@ -138,6 +143,8 @@ export const useStore = create<State>((set, get) => ({
   noticeAfterUnlock: null,
   unsaved: false,
   saveError: '',
+  backupError: '',
+  backupErrorHidden: false,
 
   async boot() {
     const info = await get().refreshInfo();
@@ -163,7 +170,7 @@ export const useStore = create<State>((set, get) => ({
     let data: VaultData;
     try { data = normalize(JSON.parse(dataJson)); } catch { get().toast('Vault data could not be read', 'error'); api.lock(true).catch(() => {}); return; }
     const notice = failedSince > 0 ? `${failedSince} wrong unlock attempt${failedSince === 1 ? '' : 's'} since you last opened the vault.` : null;
-    set({ data, phase: 'unlocked', vaultPath: path || get().vaultPath, lastActivity: Date.now(), selectedId: null, multi: [], editing: null, editDirty: false, modal: null, revealAll: false, search: '', noticeAfterUnlock: notice, unsaved: false, view: { kind: 'all' } });
+    set({ data, phase: 'unlocked', vaultPath: path || get().vaultPath, lastActivity: Date.now(), selectedId: null, multi: [], editing: null, editDirty: false, modal: null, revealAll: false, search: '', noticeAfterUnlock: notice, unsaved: false, backupError: '', backupErrorHidden: false, view: { kind: 'all' } });
     get().commit(d => addAudit(d, 'unlock', failedSince ? `${failedSince} failed attempts before` : undefined));
     // remember this vault so it reopens on next start and shows in the vault picker
     const p = get().vaultPath, cfg = get().config;
@@ -211,7 +218,11 @@ export const useStore = create<State>((set, get) => ({
     set({ data: next });
     const json = JSON.stringify(next);
     const attempt = flushSaves().then(() => api.save(json)).then(
-      () => { set({ unsaved: false }); return true; },
+      trouble => {
+        const backupError = trouble || '';
+        set(s => ({ unsaved: false, backupError, backupErrorHidden: s.backupErrorHidden && s.backupError === backupError }));
+        return true;
+      },
       e => { set({ unsaved: true, saveError: parseError(e).message }); return false; }, // App shows this until a save works
     );
     saveChain = attempt.then(() => {});
@@ -223,7 +234,8 @@ export const useStore = create<State>((set, get) => ({
     if (ok) set({ view, selectedId: null, multi: [], search: '', editing: null, editDirty: false });
     return ok;
   },
-  select(id) { if (get().editing && get().selectedId === id) return; leaveEdit(get).then(ok => { if (ok) set({ selectedId: id, multi: [], editing: null, editDirty: false }); }); },
+  select(id) { if (id && get().editing?.id === id) return; // already open in the editor
+    leaveEdit(get).then(ok => { if (ok) set({ selectedId: id, multi: [], editing: null, editDirty: false }); }); },
   toggleMulti(id, range, visible) {
     const { multi, selectedId } = get();
     if (range && visible) {
@@ -236,7 +248,9 @@ export const useStore = create<State>((set, get) => ({
       }
     }
     const base = multi.length ? multi : selectedId ? [selectedId] : [];
-    set({ multi: base.includes(id) ? base.filter(x => x !== id) : [...base, id] });
+    const next = base.includes(id) ? base.filter(x => x !== id) : [...base, id];
+    // one entry left is a plain selection: otherwise the list marks one entry and the detail pane (with its Trash button) shows another
+    set(next.length > 1 ? { multi: next } : { multi: [], selectedId: next[0] ?? null });
   },
   clearMulti() { set({ multi: [] }); },
   setSearch(search) { set({ search, selectedId: null, multi: [] }); },
@@ -302,7 +316,7 @@ export const useStore = create<State>((set, get) => ({
   async moveEntries(ids, folderId) {
     const saving = get().commit(d => ({ ...d, entries: d.entries.map(e => (ids.includes(e.id) ? { ...e, folderId, updatedAt: Date.now() } : e)) }));
     set({ multi: [] });
-    await saving;
+    return saving;
   },
   touch(id) {
     // last-used is cosmetic; saved with the next change rather than writing the file on every copy

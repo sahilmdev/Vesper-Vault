@@ -65,7 +65,7 @@ fn swapped_file_regenerate_recovery_then_save_never_bricks_the_vault() {
     let (b, _) = make_vault(d.path(), "b.vault", "pw-a", r#"{"who":"b"}"#);
     unlock_impl(&s, st(&a), "pw-a".into(), None).unwrap();
     std::fs::copy(&b, &a).unwrap();
-    let _ = regenerate_recovery_impl(&s, "pw-a".into(), None);
+    let _ = regenerate_recovery_impl(&s, "pw-a".into(), None).and_then(|k| confirm_recovery_impl(&s, k));
     let _ = save_impl(&s, r#"{"who":"a2"}"#.into());
     let bytes = std::fs::read(&a).unwrap();
     assert!(vault::open_with_password(&bytes, "pw-a", None).is_ok(), "vault bricked");
@@ -562,8 +562,105 @@ fn save_works_when_both_backup_folders_are_unusable() {
     std::fs::write(&blocked, b"").unwrap();
     lk(&s.config)["backupFolder"] = json!(st(&blocked));
     unlock_impl(&s, st(&a), "pw-a".into(), None).unwrap();
-    save_impl(&s, r#"{"n":1}"#.into()).unwrap();
+    let warning = save_impl(&s, r#"{"n":1}"#.into()).unwrap().expect("the user must be told");
+    assert!(warning.contains("automatic backup") && warning.contains("blocked"), "{warning}");
     assert_eq!(contents(&a, "pw-a"), r#"{"n":1}"#);
+    // both folders usable again: the warning goes away by itself
+    std::fs::remove_file(vault::backup_dir(&a)).unwrap();
+    std::fs::remove_file(&blocked).unwrap();
+    assert_eq!(save_impl(&s, r#"{"n":2}"#.into()).unwrap(), None);
+}
+
+fn vaults_in(dir: &Path) -> Vec<PathBuf> {
+    let mut v: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).collect();
+    v.sort();
+    v
+}
+
+/// After a password change every backup opens with the new password only, with its own old
+/// contents, including copies on a drive that was unplugged during the change.
+#[test]
+fn old_backups_follow_a_password_change() {
+    let (d, s, a, rk) = setup();
+    let (usb, away) = (d.path().join("usb"), d.path().join("usb-away"));
+    lk(&s.config)["backupFolder"] = json!(st(&usb));
+    unlock_impl(&s, st(&a), "pw-a".into(), None).unwrap();
+    for i in 0..3 {
+        assert_eq!(save_impl(&s, format!(r#"{{"n":{i}}}"#)).unwrap(), None);
+    }
+    std::thread::sleep(Duration::from_millis(1100)); // vaults are told apart by creation second
+    // a different vault with the same name shares the USB folder and must not be touched
+    std::fs::create_dir(d.path().join("other")).unwrap();
+    let (b, _) = make_vault(&d.path().join("other"), "a.vault", "pw-b", r#"{"who":"b"}"#);
+    let foreign = usb.join("a-20200101-000000-0000.vault");
+    std::fs::copy(&b, &foreign).unwrap();
+    let foreign_bytes = std::fs::read(&foreign).unwrap();
+
+    std::fs::rename(&usb, &away).unwrap();
+    std::fs::write(&usb, b"").unwrap(); // unplugged: the folder cannot be created
+    change_password_impl(&s, "pw-a".into(), None, "pw-2".into(), None).unwrap();
+    let opens = |p: &Path, pw: &str| vault::open_with_password(&std::fs::read(p).unwrap(), pw, None).is_ok();
+    let local = vaults_in(&vault::backup_dir(&a));
+    assert_eq!(local.len(), 3);
+    assert!(local.iter().all(|p| opens(p, "pw-2") && !opens(p, "pw-a")));
+    assert_eq!(local.iter().map(|p| contents(p, "pw-2")).collect::<Vec<_>>(), [r#"{"n":0}"#, r#"{"n":1}"#, r#"{"n":2}"#]);
+    assert!(save_impl(&s, r#"{"n":3}"#.into()).unwrap().is_some());
+
+    std::fs::remove_file(&usb).unwrap();
+    std::fs::rename(&away, &usb).unwrap();
+    assert_eq!(save_impl(&s, r#"{"n":4}"#.into()).unwrap(), None);
+    let ours: Vec<_> = vaults_in(&usb).into_iter().filter(|p| *p != foreign).collect();
+    assert_eq!(ours.len(), 3);
+    assert!(ours.iter().all(|p| opens(p, "pw-2") && !opens(p, "pw-a")));
+    assert_eq!(std::fs::read(&foreign).unwrap(), foreign_bytes);
+    // the recovery key still opens them
+    assert!(vault::open_with_recovery(&std::fs::read(&ours[0]).unwrap(), &rk).is_ok());
+}
+
+#[cfg(windows)]
+#[test]
+fn a_backup_that_cannot_be_rekeyed_is_reported() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (_d, s, a, _) = setup();
+    unlock_impl(&s, st(&a), "pw-a".into(), None).unwrap();
+    for i in 0..2 {
+        save_impl(&s, format!(r#"{{"n":{i}}}"#)).unwrap();
+    }
+    let old = vaults_in(&vault::backup_dir(&a))[0].clone();
+    let hold = std::fs::OpenOptions::new().read(true).share_mode(1).open(&old).unwrap();
+    change_password_impl(&s, "pw-a".into(), None, "pw-2".into(), None).unwrap();
+    let (h, dek) = {
+        let g = lk(&s.session);
+        (g.header.clone().unwrap(), g.dek.clone().unwrap())
+    };
+    assert_eq!(vault::rekey_backups(&a, &vault::backup_dir(&a), &h, &dek, None), 1);
+    drop(hold);
+    assert_eq!(save_impl(&s, r#"{"n":9}"#.into()).unwrap(), None);
+    assert!(vaults_in(&vault::backup_dir(&a)).iter().all(|p| vault::open_with_password(&std::fs::read(p).unwrap(), "pw-2", None).is_ok()));
+}
+
+/// A new recovery key counts only once the user confirms having saved it.
+#[test]
+fn new_recovery_key_takes_effect_only_when_confirmed() {
+    let (_d, s, a, rk) = setup();
+    let opens = |k: &str| vault::open_with_recovery(&std::fs::read(&a).unwrap(), k).is_ok();
+    unlock_impl(&s, st(&a), "pw-a".into(), None).unwrap();
+    let unseen = regenerate_recovery_impl(&s, "pw-a".into(), None).unwrap();
+    save_impl(&s, r#"{"n":1}"#.into()).unwrap();
+    assert!(opens(&rk) && !opens(&unseen));
+    let k = regenerate_recovery_impl(&s, "pw-a".into(), None).unwrap();
+    assert!(confirm_recovery_impl(&s, unseen.clone()).is_err(), "superseded key");
+    confirm_recovery_impl(&s, k.clone()).unwrap();
+    assert!(opens(&k) && !opens(&rk) && !opens(&unseen));
+    assert_eq!(contents(&a, "pw-a"), r#"{"n":1}"#);
+    assert!(confirm_recovery_impl(&s, k.clone()).is_err(), "only once");
+    // locking forgets an unconfirmed key
+    let late = regenerate_recovery_impl(&s, "pw-a".into(), None).unwrap();
+    lock_impl(&s, true);
+    assert!(confirm_recovery_impl(&s, late.clone()).is_err());
+    unlock_impl(&s, st(&a), "pw-a".into(), None).unwrap();
+    assert!(confirm_recovery_impl(&s, late).is_err());
+    assert!(opens(&k));
 }
 
 /// A sync client or virus scanner holds the vault open: the save fails, nothing is lost or left
@@ -648,4 +745,218 @@ fn format_v1_layout_is_unchanged() {
     assert_eq!(h["slots"][0]["kind"], "password");
     assert_eq!(h["slots"][1]["kind"], "recovery");
     assert_eq!(b.len(), 12 + n + 12 + 2 + 16);
+}
+
+// ---------- third round ----------
+
+/// Settings tells the user to restore a backup by opening it where it is. From then on it is a
+/// vault in use: saving the original vault must not rotate it away together with the new entries.
+#[test]
+fn a_backup_opened_as_a_vault_is_never_rotated_away() {
+    let (_d, s, a, _) = setup();
+    unlock_impl(&s, st(&a), "pw-a".into(), None).unwrap();
+    save_impl(&s, r#"{"n":0}"#.into()).unwrap();
+    let restored = vaults_in(&vault::backup_dir(&a))[0].clone();
+    unlock_impl(&s, st(&restored), "pw-a".into(), None).unwrap();
+    save_impl(&s, r#"{"n":"new entries"}"#.into()).unwrap();
+    unlock_impl(&s, st(&a), "pw-a".into(), None).unwrap();
+    for i in 1..8 {
+        save_impl(&s, format!(r#"{{"n":{i}}}"#)).unwrap();
+    }
+    assert!(restored.exists(), "the restored vault was deleted");
+    assert_eq!(contents(&restored, "pw-a"), r#"{"n":"new entries"}"#);
+    let plain = vaults_in(&vault::backup_dir(&a)).into_iter().filter(|p| p.is_file() && *p != restored).count();
+    assert_eq!(plain, 3, "ordinary rotation goes on");
+}
+
+/// The second folder may be one where the user keeps copies of their own ("a-20200101-x.vault").
+#[test]
+fn copies_named_by_the_user_are_not_rotated_away() {
+    let (d, s, a, _) = setup();
+    let mine = d.path().join("a-20200101-before the trip.vault");
+    std::fs::copy(&a, &mine).unwrap();
+    lk(&s.config)["backupFolder"] = json!(st(d.path()));
+    unlock_impl(&s, st(&a), "pw-a".into(), None).unwrap();
+    for i in 0..6 {
+        assert_eq!(save_impl(&s, format!(r#"{{"n":{i}}}"#)).unwrap(), None);
+    }
+    assert!(mine.exists(), "the user's own copy was deleted");
+}
+
+/// One old backup held open by a virus scanner must not stop the new backup from being made.
+#[cfg(windows)]
+#[test]
+fn one_unreadable_old_backup_does_not_block_new_ones() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (_d, s, a, _) = setup();
+    unlock_impl(&s, st(&a), "pw-a".into(), None).unwrap();
+    save_impl(&s, r#"{"n":1}"#.into()).unwrap();
+    save_impl(&s, r#"{"n":2}"#.into()).unwrap();
+    let dir = vault::backup_dir(&a);
+    let old = vaults_in(&dir)[1].clone();
+    let hold = std::fs::OpenOptions::new().read(true).share_mode(0).open(&old).unwrap();
+    vault::backup_before_write(&a, &dir, 5).unwrap();
+    drop(hold);
+    assert_eq!(vaults_in(&dir).len(), 3);
+}
+
+/// The vault file vanished: saving brings it back, and there is nothing to warn about.
+#[test]
+fn a_missing_vault_file_is_not_reported_as_a_backup_problem() {
+    let (_d, s, a, _) = setup();
+    unlock_impl(&s, st(&a), "pw-a".into(), None).unwrap();
+    save_impl(&s, r#"{"n":1}"#.into()).unwrap();
+    std::fs::remove_file(&a).unwrap();
+    assert_eq!(save_impl(&s, r#"{"n":2}"#.into()).unwrap(), None);
+}
+
+/// Windows ignores case in names, so a vault renamed "a" -> "A" keeps its backups folder.
+#[cfg(windows)]
+#[test]
+fn backups_follow_a_change_of_case_in_the_file_name() {
+    let (d, s, a, _) = setup();
+    unlock_impl(&s, st(&a), "pw-a".into(), None).unwrap();
+    for i in 0..3 {
+        save_impl(&s, format!(r#"{{"n":{i}}}"#)).unwrap();
+    }
+    let up = d.path().join("A.vault");
+    std::fs::rename(&a, &up).unwrap();
+    unlock_impl(&s, st(&up), "pw-a".into(), None).unwrap();
+    change_password_impl(&s, "pw-a".into(), None, "pw-2".into(), None).unwrap();
+    save_impl(&s, r#"{"n":"last"}"#.into()).unwrap();
+    let all = vaults_in(&vault::backup_dir(&up));
+    assert_eq!(all.len(), 3);
+    let mut have: Vec<_> = all.iter().map(|p| vault::open_with_password(&std::fs::read(p).unwrap(), "pw-2", None).map(|x| String::from_utf8(x.2.to_vec()).unwrap()).unwrap_or("old password".into())).collect();
+    have.sort();
+    assert_eq!(have, [r#"{"n":1}"#, r#"{"n":2}"#, r#"{"n":2}"#]);
+}
+
+/// Another vault's backups in a shared folder are recognised from the header alone; reading all
+/// of them in full on every save would be very slow on a USB drive.
+#[test]
+fn rekey_skips_other_vaults_by_header() {
+    let d = tempfile::tempdir().unwrap();
+    let nv = vault::create("pw", None, KdfParams::TEST).unwrap();
+    let other = Header { created: nv.header.created + 1, ..nv.header.clone() };
+    let p = d.path().join("a-20200101-000000-0000.vault");
+    // sealed with our key only so that being read in full shows up as a rewrite
+    vault::write_atomic(&p, &other, &nv.dek, b"{}").unwrap();
+    let before = std::fs::read(&p).unwrap();
+    assert_eq!(vault::rekey_backups(&d.path().join("a.vault"), d.path(), &nv.header, &nv.dek, None), 0);
+    assert_eq!(std::fs::read(&p).unwrap(), before);
+}
+
+/// A sync client puts an older copy of the file back while the new recovery key is being written
+/// down. Confirming the key must not bring the replaced password back.
+#[test]
+fn confirming_a_recovery_key_never_revives_an_old_password() {
+    let (_d, s, a, _) = setup();
+    let old = std::fs::read(&a).unwrap();
+    unlock_impl(&s, st(&a), "pw-a".into(), None).unwrap();
+    change_password_impl(&s, "pw-a".into(), None, "pw-2".into(), None).unwrap();
+    let k = regenerate_recovery_impl(&s, "pw-2".into(), None).unwrap();
+    std::fs::write(&a, &old).unwrap();
+    confirm_recovery_impl(&s, k.clone()).unwrap();
+    save_impl(&s, r#"{"n":1}"#.into()).unwrap();
+    let b = std::fs::read(&a).unwrap();
+    assert!(vault::open_with_password(&b, "pw-a", None).is_err(), "old password is back");
+    assert!(vault::open_with_password(&b, "pw-2", None).is_ok());
+    assert!(vault::open_with_recovery(&b, &k).is_ok());
+}
+
+/// Locking with a PIN while a slow save runs and unlocking again at once must show what that save
+/// wrote, not the file from before it: the next save would silently undo the last change.
+#[test]
+fn quick_unlock_waits_for_a_running_save() {
+    let (_d, s, a, _) = setup();
+    unlock_impl(&s, st(&a), "pw-a".into(), None).unwrap();
+    let hash = crypto::hash_pin(PIN).unwrap();
+    let data = |n: u32| format!(r#"{{"n":{n},"settings":{{"pinHash":"{hash}"}}}}"#);
+    save_impl(&s, data(1)).unwrap();
+    let (h, dek) = {
+        let g = lk(&s.session);
+        (g.header.clone().unwrap(), g.dek.clone().unwrap())
+    };
+    lock_impl(&s, false);
+    let s = Arc::new(s);
+    let io = lk(&s.io); // the save under way
+    let t = {
+        let s = s.clone();
+        std::thread::spawn(move || quick_unlock_pin_impl(&s, PIN.into()).map(|u| u.data))
+    };
+    std::thread::sleep(Duration::from_millis(1500));
+    write_vault(&s, &a, &h, &dek, data(2).as_bytes()).unwrap();
+    drop(io);
+    assert_eq!(t.join().unwrap().unwrap(), data(2));
+}
+
+/// A lockout file claiming "a lockout that ended long ago" must not wipe the counter kept in
+/// memory and in the registry copy.
+#[test]
+fn a_forged_expired_lockout_does_not_reset_the_counter() {
+    let (_d, s, a, _) = setup();
+    let mut guesses = 0;
+    for _ in 0..40 {
+        match unlock_impl(&s, st(&a), "guess".into(), None) {
+            Err(e) if e.starts_with("LOCKED:") => break,
+            _ => guesses += 1,
+        }
+        std::fs::write(security::file(&s.data_dir), br#"{"failures":0,"lockedUntil":1,"failedSinceSuccess":0}"#).unwrap();
+    }
+    assert!(guesses < security::MAX_FAILURES, "{guesses} free guesses");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_forged_expired_lockout_does_not_reset_the_registry_copy() {
+    let d = tempfile::tempdir().unwrap();
+    let name = format!("test-{}", security::mirror_name(d.path()));
+    let new = || security::Tracker::with_mirror(d.path(), Some(name.clone()));
+    let (now, i) = (1_000_000, Instant::now());
+    let mut t = new();
+    for _ in 0..10 {
+        t.fail_for(now, i, "v");
+    }
+    std::fs::write(security::file(d.path()), br#"{"failures":0,"lockedUntil":1,"failedSinceSuccess":0}"#).unwrap();
+    let left = new().current(now, i).failures; // restarted
+    platform::mirror_delete(&name);
+    assert_eq!(left, 10);
+}
+
+/// A restored backup with a master password of its own keeps it when the original vault is opened
+/// and saved again; one that was only looked at still follows a password change like any backup.
+#[test]
+fn a_restored_backup_keeps_the_password_it_was_given() {
+    let (_d, s, a, _) = setup();
+    unlock_impl(&s, st(&a), "pw-a".into(), None).unwrap();
+    for i in 0..2 {
+        save_impl(&s, format!(r#"{{"n":{i}}}"#)).unwrap();
+    }
+    let b = vaults_in(&vault::backup_dir(&a));
+    let (restored, looked_at) = (b[0].clone(), b[1].clone());
+    unlock_impl(&s, st(&looked_at), "pw-a".into(), None).unwrap();
+    save_impl(&s, r#"{"n":"looked at"}"#.into()).unwrap();
+    unlock_impl(&s, st(&restored), "pw-a".into(), None).unwrap();
+    change_password_impl(&s, "pw-a".into(), None, "pw-own".into(), None).unwrap();
+    unlock_impl(&s, st(&a), "pw-a".into(), None).unwrap();
+    save_impl(&s, r#"{"n":3}"#.into()).unwrap();
+    change_password_impl(&s, "pw-a".into(), None, "pw-2".into(), None).unwrap();
+    let opens = |p: &Path, pw: &str| vault::open_with_password(&std::fs::read(p).unwrap(), pw, None).is_ok();
+    assert!(opens(&restored, "pw-own"), "its password was replaced");
+    assert!(opens(&looked_at, "pw-2") && !opens(&looked_at, "pw-a"));
+}
+
+/// Wrong PINs before a quick unlock are reported like wrong passwords before an unlock.
+#[test]
+fn quick_unlock_reports_the_wrong_attempts_before_it() {
+    let (_d, s, a, _) = setup();
+    unlock_impl(&s, st(&a), "pw-a".into(), None).unwrap();
+    save_impl(&s, format!(r#"{{"settings":{{"pinHash":"{}"}}}}"#, crypto::hash_pin(PIN).unwrap())).unwrap();
+    lock_impl(&s, false);
+    for _ in 0..2 {
+        assert!(quick_unlock_pin_impl(&s, "0000".into()).is_err());
+    }
+    assert_eq!(quick_unlock_pin_impl(&s, PIN.into()).unwrap().failed_since_success, 2);
+    lock_impl(&s, false);
+    assert_eq!(quick_unlock_pin_impl(&s, PIN.into()).unwrap().failed_since_success, 0);
 }

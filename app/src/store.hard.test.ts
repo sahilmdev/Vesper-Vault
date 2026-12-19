@@ -237,3 +237,55 @@ describe('one vault at a time', () => {
     expect(byId('a')!.deletedAt).toBeTruthy();
   });
 });
+
+describe('backup warnings', () => {
+  it('show until a save works, stay closed once dismissed, and return for a new problem', async () => {
+    const { api } = await import('./api');
+    const say = (m: string | null) => vi.mocked(api.save).mockImplementationOnce(async () => m);
+    say('usb gone');
+    expect(await S().commit(d => d)).toBe(true);
+    expect(S()).toMatchObject({ backupError: 'usb gone', backupErrorHidden: false, unsaved: false });
+    useStore.setState({ backupErrorHidden: true });
+    say('usb gone'); await S().commit(d => d);
+    expect(S().backupErrorHidden).toBe(true);
+    say('disk full'); await S().commit(d => d);
+    expect(S()).toMatchObject({ backupError: 'disk full', backupErrorHidden: false });
+    say(null); await S().commit(d => d);
+    expect(S().backupError).toBe('');
+  });
+});
+
+describe('selection', () => {
+  it('ctrl-clicking down to one entry selects that one, so list and detail pane agree', () => {
+    useStore.setState({ selectedId: 'a' });
+    S().toggleMulti('b');
+    expect(S().multi).toEqual(['a', 'b']);
+    S().toggleMulti('a');
+    expect([S().multi, S().selectedId]).toEqual([[], 'b']);
+    S().toggleMulti('b');
+    expect([S().multi, S().selectedId]).toEqual([[], null]);
+  });
+
+  it('clicking the entry that was selected before "New entry" opens it again', async () => {
+    useStore.setState({ selectedId: 'a' });
+    S().startNew();
+    S().select('a');
+    await tick();
+    expect([S().editing, S().selectedId]).toEqual([null, 'a']);
+  });
+
+  it('clicking the entry that is being edited never throws the edits away', async () => {
+    S().startEdit('a');
+    useStore.setState({ editDirty: true });
+    S().setSearch('a');
+    S().select('a');
+    await tick();
+    expect([S().editing?.id, S().confirmReq]).toEqual(['a', null]);
+  });
+
+  it('a move reports whether it was really saved', async () => {
+    expect(await S().moveEntries(['a'], 'f')).toBe(true);
+    auto = 'fail';
+    expect(await S().moveEntries(['a'], 'g')).toBe(false);
+  });
+});

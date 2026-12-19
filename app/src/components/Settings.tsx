@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { flushLock, flushSaves, useStore } from '../store';
 import { api, dialogs, parseError, setAutostart } from '../api';
 import { FONTS, MONO_FONTS } from '../lib/defaults';
@@ -150,6 +150,8 @@ function MasterPassword() {
   const [pw, setPw] = useState(''); const [pw2, setPw2] = useState(''); const [kf, setKf] = useState<string | null>(null);
   const [err, setErr] = useState(''); const [busy, setBusy] = useState(false);
   const [meta, setMeta] = useState<{ keyfile: boolean } | null>(null);
+  const shown = useRef(true); // Settings can be closed while the change is still running
+  useEffect(() => { shown.current = true; return () => { shown.current = false; }; }, []);
   useEffect(() => { api.vaultMeta().then(setMeta).catch(() => {}); }, [open]);
   const pick = async (set: (p: string) => void) => { const p = await dialogs.openFile('Choose key file'); if (p) set(p); };
   const make = async () => { const p = await dialogs.saveFile('Save new key file', 'vault.key'); if (p) { try { await api.generateKeyfile(p); setKf(p); } catch (e) { setErr(parseError(e).message); } } };
@@ -170,7 +172,7 @@ function MasterPassword() {
       if (keyfiles[vaultPath] !== config.keyfiles[vaultPath]) setConfig({ keyfiles });
       await commit(d => addAudit(d, 'password-changed', kf ? 'with key file' : undefined));
       toast('Master password changed'); setOpen(false); setCur(''); setPw(''); setPw2(''); setCurKf(null); setKf(null);
-    } catch (e) { setErr(credentialError(e)); }
+    } catch (e) { const m = credentialError(e); setErr(m); if (!shown.current) toast(`Master password not changed: ${m}`, 'error'); }
     finally { setBusy(false); }
   }
   return (
@@ -202,16 +204,40 @@ function RecoveryKey() {
   const [open, setOpen] = useState(false);
   const [pw, setPw] = useState(''); const [kf, setKf] = useState<string | null>(null);
   const [key, setKey] = useState(''); const [err, setErr] = useState(''); const [busy, setBusy] = useState(false);
+  // The new key only replaces the old one after "I saved it". Leaving before that says so.
+  const state = useRef<'idle' | 'open' | 'gone'>('idle');
+  const notUsed = () => { state.current = 'idle'; toast('New recovery key not activated. Your old one still works.', 'error'); };
+  useEffect(() => {
+    if (state.current === 'gone') state.current = 'idle'; // React runs effects twice in development
+    return () => { if (state.current === 'open') notUsed(); state.current = 'gone'; };
+  }, []);
   async function create() {
     if (busy || !pw) return;
     setBusy(true); setErr('');
-    try { await flushSaves(); const k = await api.regenerateRecovery(pw, kf); setKey(k); setPw(''); await commit(d => addAudit(d, 'recovery-regenerated')); }
-    catch (e) { setErr(credentialError(e)); } finally { setBusy(false); }
+    state.current = 'open';
+    try { await flushSaves(); setKey(await api.regenerateRecovery(pw, kf)); setPw(''); }
+    catch (e) { if (state.current === 'open') state.current = 'idle'; setErr(credentialError(e)); } finally { setBusy(false); }
+  }
+  async function saved() {
+    if (busy) return;
+    setBusy(true); setErr('');
+    state.current = 'idle';
+    try {
+      await flushSaves();
+      await api.confirmRecovery(key);
+      setKey(''); setOpen(false);
+      toast('New recovery key is active. Keep it somewhere safe and offline');
+      await commit(d => addAudit(d, 'recovery-regenerated'));
+    } catch (e) {
+      if ((state.current as string) === 'gone') notUsed(); // Settings was closed meanwhile: the error below has nowhere to show
+      else state.current = 'open';
+      setErr(parseError(e).message);
+    } finally { setBusy(false); }
   }
   return (
     <div className="sgroup"><h4>Recovery key</h4>
-      <Row title="Create a new recovery key" desc="Use this if you lost your old one. The old key stops working.">
-        <button className="btn ghost sm" onClick={() => { setOpen(!open); setKey(''); }}>{open ? 'Close' : 'Create new'}</button>
+      <Row title="Create a new recovery key" desc="Use this if you lost your old one. The old key stops working once you confirm you saved the new one.">
+        <button className="btn ghost sm" disabled={busy} onClick={() => { if (key) notUsed(); setOpen(!open); setKey(''); setErr(''); }}>{open ? 'Close' : 'Create new'}</button>
       </Row>
       {open && !key && (
         <div className="stack" style={{ padding: '.4rem 0 1rem' }}>
@@ -223,14 +249,21 @@ function RecoveryKey() {
       )}
       {key && (<div style={{ padding: '.4rem 0 1rem' }}>
         <div className="reckey">{key}</div>
-        <div className="row" style={{ marginTop: '.7rem' }}><button className="btn ghost sm" onClick={() => copy(key, 'Recovery key')}><Icon name="copy" />Copy</button><div className="spacer" /><button className="btn primary sm" onClick={() => { setKey(''); setOpen(false); toast('Keep it somewhere safe and offline'); }}>I saved it</button></div>
+        <p className="help" style={{ marginTop: '.6rem' }}>Write this down or store it offline now. Your old key keeps working until you press “I saved it”.</p>
+        {err && <div className="error-text">{err}</div>}
+        <div className="row" style={{ marginTop: '.7rem' }}><button className="btn ghost sm" onClick={() => copy(key, 'Recovery key')}><Icon name="copy" />Copy</button><div className="spacer" /><button className="btn primary sm" disabled={busy} onClick={saved}>I saved it</button></div>
       </div>)}
     </div>
   );
 }
 
 function Backups() {
-  const { config, setConfig, toast } = useStore();
+  const { config, setConfig, toast, commit, backupError } = useStore();
+  // saves once so a new folder gets its first copy now and any problem shows at once
+  const setFolder = async (backupFolder: string) => {
+    await setConfig({ backupFolder });
+    if (await commit(d => d) && backupFolder && !useStore.getState().backupError) toast('First copy saved there');
+  };
   const [info, setInfo] = useState<{ dir: string; files: { name: string; size: number }[] } | null>(null);
   const [meta, setMeta] = useState<{ path: string; size: number; created: number } | null>(null);
   useEffect(() => { api.backupsInfo().then(setInfo).catch(() => {}); api.vaultMeta().then(setMeta).catch(() => {}); }, []);
@@ -240,20 +273,21 @@ function Backups() {
       <Row title="Created">{meta ? formatDate(meta.created * 1000) : ''}</Row>
     </div>
     <div className="sgroup"><h4>Automatic backups</h4>
+      {backupError && <div className="banner warn" role="alert"><Icon name="warn" />{backupError}<div className="spacer" /><button className="link" style={{ whiteSpace: 'nowrap' }} onClick={async () => { const ok = await commit(d => d) && !useStore.getState().backupError; toast(ok ? 'Backups are working again' : 'The backup still does not work', ok ? 'info' : 'error'); }}>Try again</button></div>}
       <Row title="Keep backups" desc="Every save keeps a copy of the previous version. Backups are encrypted exactly like the vault.">
         <select className="select" style={{ width: '8rem' }} value={config.backupCount} onChange={e => setConfig({ backupCount: +e.target.value })}>
           {[0, 3, 5, 10, 20, 50].map(n => <option key={n} value={n}>{n ? `Last ${n}` : 'Off'}</option>)}
         </select>
       </Row>
       <Row title="Also copy to another folder" desc={config.backupFolder ? <span className="mono">{config.backupFolder}</span> : 'For example a USB drive or a folder you sync yourself.'}>
-        {config.backupFolder && <button className="btn ghost sm" onClick={() => setConfig({ backupFolder: '' })}>Remove</button>}
-        <button className="btn ghost sm" onClick={async () => { const p = await dialogs.openFolder('Choose a backup folder'); if (p) { setConfig({ backupFolder: p }); toast('Backups will also be copied there'); } }}>Choose…</button>
+        {config.backupFolder && <button className="btn ghost sm" onClick={() => setFolder('')}>Remove</button>}
+        <button className="btn ghost sm" onClick={async () => { const p = await dialogs.openFolder('Choose a backup folder'); if (p) await setFolder(p); }}>Choose…</button>
       </Row>
       {info && (<div style={{ marginTop: '.6rem' }}>
         <div className="help" style={{ wordBreak: 'break-all' }}>Saved in {info.dir}</div>
         <div className="audit" style={{ marginTop: '.5rem' }}>{info.files.slice(0, 8).map(f => <div key={f.name}><span className="mono" style={{ fontSize: '.8rem' }}>{f.name}</span><span className="faint">{formatBytes(f.size)}</span></div>)}
           {!info.files.length && <div className="faint">No backups yet. One is made on the next save.</div>}</div>
-        <p className="help">To restore one, open it from the lock screen with “switch → Open vault file”. It uses the master password that was current at that time.</p>
+        <p className="help">To restore one, open it from the lock screen with “switch → Open vault file”. Backups open with your current master password: they are updated when you change it. Copies you made yourself (Export, or files you moved elsewhere) are not, so delete those if an old password leaks.</p>
       </div>)}
     </div>
   </>);

@@ -1,6 +1,6 @@
-import { useMemo } from 'react';
+import { memo, useMemo, useRef, type MouseEvent } from 'react';
 import { useStore, type SortKey } from '../store';
-import { descendantIds, folderPath, live, matches, subtitle, initials, DAY, relTime, primaryPassword } from '../lib/vaultOps';
+import { descendantIds, folderPath, live, matches, subtitle, initials, DAY, relTime, realPasswords } from '../lib/vaultOps';
 import type { Entry, VaultData } from '../types';
 import { Icon } from './Icon';
 import { DRAG_ENTRY } from './Sidebar';
@@ -54,43 +54,52 @@ export function entryColor(d: VaultData, e: Entry) {
   return d.folders.find(f => f.id === e.folderId)?.color ?? '#6d6a63';
 }
 
+type Click = (id: string, ev: MouseEvent) => void;
+
+/** Memoised: with thousands of entries, drawing every row again on each mouse move or message froze the window. */
+const Row = memo(function Row({ e, color, weak, on, multi, inTrash, click }: { e: Entry; color: string; weak: boolean; on: boolean; multi: boolean; inTrash: boolean; click: { current: Click } }) {
+  const expired = e.expiresAt && e.expiresAt < Date.now();
+  return (
+    <button
+      className={`ent ${on ? 'on' : ''} ${multi ? 'multi' : ''}`}
+      onClick={ev => click.current(e.id, ev)}
+      draggable={!inTrash}
+      onDragStart={ev => { const sel = useStore.getState().multi; ev.dataTransfer.setData(DRAG_ENTRY, JSON.stringify(sel.includes(e.id) ? sel : [e.id])); ev.dataTransfer.effectAllowed = 'move'; }}
+    >
+      <EntryIcon e={e} color={color} />
+      <div className="tx">
+        <div className="t">{e.title || <span className="faint">Untitled</span>}</div>
+        <div className="s">{inTrash ? `Deleted ${relTime(e.deletedAt)}` : subtitle(e)}</div>
+      </div>
+      <div className="badges">
+        {expired && <span className="pill danger">expired</span>}
+        {weak && !inTrash && <span className="pill warn">weak</span>}
+        {e.favorite && !inTrash && <svg className="i star" viewBox="0 0 24 24"><path d="M12 3l2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1-4.4-4.3 6.1-.9z" /></svg>}
+      </div>
+    </button>
+  );
+});
+
 export function EntryList() {
   const { data, view, selectedId, multi, select, toggleMulti, clearMulti, sort, setSort, trash, restore, destroy, confirm, openModal, setFavorite, config } = useStore();
   const { title, items, grouped } = useVisible();
   useHealth(); // scores arrive in the background: show "weak" marks as they do
+  const click = useRef<Click>(() => {});
   if (!data) return null;
   // Shift-click ranges follow the on-screen order (grouped by top folder when grouping is on).
   const groups = new Map<string, Entry[]>();
-  if (grouped) for (const e of items) { const k = topFolder(data, e); groups.set(k, [...(groups.get(k) ?? []), e]); }
+  if (grouped) for (const e of items) { const k = topFolder(data, e); const g = groups.get(k); if (g) g.push(e); else groups.set(k, [e]); }
   const order = [...groups.keys()].sort((a, b) => (a === 'Unfiled' ? 1 : b === 'Unfiled' ? -1 : a.localeCompare(b)));
   const ids = (grouped ? order.flatMap(k => groups.get(k)!) : items).map(e => e.id);
   // a search lists live entries even when started from the Trash: never offer permanent deletion for those
   const inTrash = view.kind === 'trash' && !useStore.getState().search.trim();
 
+  click.current = (id, ev) => (ev.ctrlKey || ev.metaKey ? toggleMulti(id) : ev.shiftKey ? toggleMulti(id, true, ids) : select(id));
+  const picked = new Set(multi);
   const row = (e: Entry) => {
-    const pw = primaryPassword(e)?.value;
-    const weak = (pw ? peekStrength(pw)?.score ?? 4 : 4) <= 1;
-    const expired = e.expiresAt && e.expiresAt < Date.now();
-    return (
-      <button
-        key={e.id}
-        className={`ent ${e.id === selectedId && !multi.length ? 'on' : ''} ${multi.includes(e.id) ? 'multi' : ''}`}
-        onClick={ev => (ev.ctrlKey || ev.metaKey ? toggleMulti(e.id) : ev.shiftKey ? toggleMulti(e.id, true, ids) : select(e.id))}
-        draggable={!inTrash}
-        onDragStart={ev => { ev.dataTransfer.setData(DRAG_ENTRY, JSON.stringify(multi.includes(e.id) ? multi : [e.id])); ev.dataTransfer.effectAllowed = 'move'; }}
-      >
-        <EntryIcon e={e} color={entryColor(data, e)} />
-        <div className="tx">
-          <div className="t">{e.title || <span className="faint">Untitled</span>}</div>
-          <div className="s">{inTrash ? `Deleted ${relTime(e.deletedAt)}` : subtitle(e)}</div>
-        </div>
-        <div className="badges">
-          {expired && <span className="pill danger">expired</span>}
-          {weak && !inTrash && <span className="pill warn">weak</span>}
-          {e.favorite && !inTrash && <svg className="i star" viewBox="0 0 24 24"><path d="M12 3l2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1-4.4-4.3 6.1-.9z" /></svg>}
-        </div>
-      </button>
-    );
+    // same rule as the Security view: any of the entry's passwords counts
+    const weak = realPasswords(e).some(f => (peekStrength(f.value)?.score ?? 4) <= 1);
+    return <Row key={e.id} e={e} color={entryColor(data, e)} weak={weak} on={e.id === selectedId && !multi.length} multi={picked.has(e.id)} inTrash={inTrash} click={click} />;
   };
 
   let body: React.ReactNode;

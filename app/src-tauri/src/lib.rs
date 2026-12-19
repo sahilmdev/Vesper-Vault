@@ -39,6 +39,8 @@ struct Session {
     quick_allowed: bool,
     pin_hash: Option<String>,
     hello_enabled: bool,
+    /// new recovery key shown to the user but not in force until they say they saved it
+    pending_recovery: Option<Zeroizing<String>>,
 }
 
 impl Session {
@@ -319,10 +321,30 @@ fn check_payload(data: &str) -> Result<(), ()> {
     serde_json::from_str::<serde::de::IgnoredAny>(data).map(|_| ()).map_err(|_| ())
 }
 
-/// Backs up the current vault file and replaces it. The caller holds `io`.
-fn write_vault(st: &AppState, path: &Path, header: &Header, dek: &[u8; 32], payload: &[u8]) -> R<()> {
-    let _ = vault::backup_before_write(path, &vault::backup_dir(path), backup_count(st));
-    vault::write_atomic(path, header, dek, payload).map_err(err)
+/// Backs up the current vault file and replaces it, then makes a second copy if a folder is set.
+/// The caller holds `io`. Backup trouble never fails the write; it is returned as a message for
+/// the user.
+fn write_vault(st: &AppState, path: &Path, header: &Header, dek: &[u8; 32], payload: &[u8]) -> R<Option<String>> {
+    let (dir, keep) = (vault::backup_dir(path), backup_count(st));
+    let extra = lk(&st.config)["backupFolder"].as_str().filter(|s| !s.is_empty()).map(PathBuf::from);
+    let mut trouble = Vec::new();
+    let prev = vault::header_at(path);
+    if let Err(e) = vault::backup_before_write(path, &dir, keep) {
+        trouble.push(format!("The automatic backup could not be made ({e})."));
+    }
+    vault::write_atomic(path, header, dek, payload).map_err(err)?;
+    if let Some(x) = &extra {
+        if vault::rotate_backup(path, x, keep).is_err() {
+            trouble.push(format!("The second backup could not be saved to {}. Check that the drive is connected and has free space.", x.display()));
+        }
+    }
+    // After every write, not only a password change: a USB drive that was unplugged then is
+    // brought up to date as soon as it is back.
+    let stale: usize = std::iter::once(&dir).chain(&extra).map(|d| vault::rekey_backups(path, d, header, dek, prev.as_ref())).sum();
+    if stale > 0 {
+        trouble.push(format!("{stale} older backup(s) could not be updated and may still open with a previous password."));
+    }
+    Ok((!trouble.is_empty()).then(|| trouble.join(" ")))
 }
 
 fn backup_count(st: &AppState) -> usize {
@@ -439,7 +461,9 @@ fn unlock_recovery_impl(st: &AppState, path: String, recovery_key: String, new_p
     Ok(Unlocked { data, failed_since_success: 0, path })
 }
 
-fn reread(st: &AppState) -> R<Unlocked> {
+fn reread(st: &AppState, failed_since_success: u32) -> R<Unlocked> {
+    // wait for a running save: the file from before it would undo the last change
+    let _io = lk(&st.io);
     let mut s = lk(&st.session);
     let path = s.path.clone().ok_or("No vault open")?;
     let dek = s.dek.as_ref().ok_or("No vault open")?;
@@ -449,7 +473,7 @@ fn reread(st: &AppState) -> R<Unlocked> {
     s.unlocked = true;
     s.quick_allowed = false;
     s.absorb_settings(&pt);
-    Ok(Unlocked { data: payload_string(&pt)?, failed_since_success: 0, path: path.to_string_lossy().into() })
+    Ok(Unlocked { data: payload_string(&pt)?, failed_since_success, path: path.to_string_lossy().into() })
 }
 
 fn quick_ready(st: &AppState, t: &mut security::Tracker) -> R<()> {
@@ -479,9 +503,11 @@ fn quick_unlock_pin_impl(st: &AppState, pin: String) -> R<Unlocked> {
     if !crypto::verify_pin(&pin, &hash) {
         return Err(record_failure(st, &mut t, "Wrong PIN"));
     }
-    t.succeed_for(&session_target(st));
+    let target = session_target(st);
+    let before = t.current(now_secs(), Instant::now()).failed_for(&target);
+    t.succeed_for(&target);
     drop(t);
-    reread(st)
+    reread(st, before)
 }
 
 #[tauri::command]
@@ -504,9 +530,11 @@ async fn quick_unlock_hello(app: AppHandle, st: State<'_, AppState>) -> R<Unlock
     if !lk(&st.session).hello_enabled {
         return Err("Windows Hello is not enabled for this vault".into());
     }
-    t.succeed_for(&session_target(&st));
+    let target = session_target(&st);
+    let before = t.current(now_secs(), Instant::now()).failed_for(&target);
+    t.succeed_for(&target);
     drop(t);
-    reread(&st)
+    reread(&st, before)
 }
 
 #[tauri::command]
@@ -538,11 +566,12 @@ fn lock_impl(st: &AppState, full: bool) {
 }
 
 #[tauri::command]
-async fn save(st: State<'_, AppState>, data: String) -> R<()> {
+async fn save(st: State<'_, AppState>, data: String) -> R<Option<String>> {
     save_impl(&st, data)
 }
 
-fn save_impl(st: &AppState, data: String) -> R<()> {
+/// Ok(Some(message)) = saved, but something is wrong with the backups.
+fn save_impl(st: &AppState, data: String) -> R<Option<String>> {
     let data = Zeroizing::new(data);
     if check_payload(&data).is_err() {
         return Err("Refusing to save invalid data".into());
@@ -559,14 +588,9 @@ fn save_impl(st: &AppState, data: String) -> R<()> {
     if std::fs::read(&path).is_ok_and(|b| vault::is_foreign(&b, &header, &dek)) {
         return Err(FOREIGN.into());
     }
-    let extra = lk(&st.config)["backupFolder"].as_str().filter(|s| !s.is_empty()).map(PathBuf::from);
-    write_vault(st, &path, &header, &dek, data.as_bytes())?;
-    if let Some(dir) = extra {
-        // second copy (e.g. a USB drive). Failure here must not fail the save.
-        let _ = vault::rotate_backup(&path, &dir, backup_count(st));
-    }
+    let backup_trouble = write_vault(st, &path, &header, &dek, data.as_bytes())?;
     st.if_still_open(&path, |s| s.absorb_settings(data.as_bytes()));
-    Ok(())
+    Ok(backup_trouble)
 }
 
 fn current(st: &AppState) -> R<(PathBuf, Vec<u8>)> {
@@ -614,6 +638,8 @@ fn change_password_impl(st: &AppState, current_password: String, current_keyfile
     Ok(())
 }
 
+/// Checks the password and returns a new recovery key to show. The old key keeps working until
+/// confirm_recovery, so a key the user never got to see cannot replace one they have.
 #[tauri::command]
 async fn regenerate_recovery(st: State<'_, AppState>, password: String, keyfile: Option<String>) -> R<String> {
     regenerate_recovery_impl(&st, password, keyfile)
@@ -624,12 +650,41 @@ fn regenerate_recovery_impl(st: &AppState, password: String, keyfile: Option<Str
     let _io = lk(&st.io);
     let (path, bytes) = current(st)?;
     let kf = read_keyfile(&keyfile)?;
-    let (header, dek, pt) = guarded(st, &path, || vault::open_with_password(&bytes, &password, kf.as_deref()))?;
+    let (_, dek, _) = guarded(st, &path, || vault::open_with_password(&bytes, &password, kf.as_deref()))?;
     require_session_key(st, &dek)?;
-    let (h2, key) = vault::rewrap_recovery(&header, &dek).map_err(err)?;
-    write_vault(st, &path, &h2, &dek, &pt)?;
-    st.if_still_open(&path, |s| s.header = Some(h2));
+    let key = crypto::new_recovery_key();
+    st.if_still_open(&path, |s| s.pending_recovery = Some(Zeroizing::new(key.clone())));
     Ok(key)
+}
+
+/// The user has saved the new recovery key: put it in force and retire the old one.
+#[tauri::command]
+async fn confirm_recovery(st: State<'_, AppState>, key: String) -> R<()> {
+    confirm_recovery_impl(&st, key)
+}
+
+fn confirm_recovery_impl(st: &AppState, key: String) -> R<()> {
+    let key = Zeroizing::new(key);
+    let _io = lk(&st.io);
+    let (path, bytes) = current(st)?;
+    // Our own header, as in save: the file may be an older copy with a replaced password, put back
+    // by a sync client since the password was checked.
+    let (header, dek) = {
+        let s = lk(&st.session);
+        if s.pending_recovery.as_ref().is_none_or(|p| **p != *key) {
+            return Err("This recovery key is no longer valid. Create a new one.".into());
+        }
+        (s.header.clone().ok_or("Vault is locked")?, s.dek.clone().ok_or("Vault is locked")?)
+    };
+    // fails for a different vault at this path
+    let (_, pt) = vault::decrypt_with_dek(&bytes, &dek).map_err(err)?;
+    let h2 = vault::rewrap_recovery(&header, &dek, &key).map_err(err)?;
+    write_vault(st, &path, &h2, &dek, &pt)?;
+    st.if_still_open(&path, |s| {
+        s.header = Some(h2);
+        s.pending_recovery = None;
+    });
+    Ok(())
 }
 
 #[tauri::command]
@@ -900,6 +955,7 @@ pub fn run() {
             verify_master,
             change_password,
             regenerate_recovery,
+            confirm_recovery,
             vault_meta,
             hash_pin,
             generate_keyfile,

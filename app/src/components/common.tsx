@@ -25,12 +25,14 @@ export function Modal({ title, onClose, children, footer, size = '', isConfirm =
       if (opener?.isConnected && document.activeElement === document.body) opener.focus();
     };
   }, [opener]);
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose; // subscribing again during a key press would lose that press
   useEffect(() => {
     // Escape closes only the top-most dialog: a confirm prompt over another modal must not close both
-    const k = (e: KeyboardEvent) => { if (e.key === 'Escape' && (isConfirm || !useStore.getState().confirmReq)) onClose(); };
+    const k = (e: KeyboardEvent) => { if (e.key === 'Escape' && (isConfirm || !useStore.getState().confirmReq)) closeRef.current(); };
     window.addEventListener('keydown', k);
     return () => window.removeEventListener('keydown', k);
-  }, [onClose, isConfirm]);
+  }, [isConfirm]);
   return createPortal(
     <div className="overlay" ref={overlay} onMouseDown={e => { if (e.target === e.currentTarget) onClose(); }}>
       <div className={`modal ${size}`} role="dialog" tabIndex={-1} aria-modal="true" aria-label={title}>
@@ -58,11 +60,14 @@ export function ConfirmHost() {
   );
 }
 
-export function Toasts() {
+/** Short-lived messages. `standing` ones stay until dealt with and are stacked above, clear of the editor's Save bar. */
+export function Toasts({ standing }: { standing?: ReactNode }) {
   const toasts = useStore(s => s.toasts);
   const dismiss = useStore(s => s.dismissToast);
   return (
     <div className="toasts" aria-live="polite">
+      {standing}
+      <div className="short" style={{ minHeight: standing ? '3rem' : 0 }}>
       {toasts.map(t => (
         <div key={t.id} className={`toast ${t.kind}`} onClick={() => dismiss(t.id)}>
           {t.kind === 'copy' && t.seconds ? (
@@ -71,6 +76,7 @@ export function Toasts() {
           <span>{t.text}</span>
         </div>
       ))}
+      </div>
     </div>
   );
 }
@@ -88,7 +94,7 @@ export function StrengthBars({ value, showLabel = true }: { value: string; showL
   // a master password typed on the setup or recovery screen must not stay behind in the score cache
   useEffect(() => () => { if (useStore.getState().phase !== 'unlocked') clearStrengthCache(); }, []);
   return (
-    <div className="row" style={{ gap: '.7rem' }}>
+    <div className="row" style={{ gap: '.7rem', flex: 1 }}>
       <div className={`bars s${s.score}`}>{[0, 1, 2, 3].map(i => <i key={i} className={value && i < Math.max(1, s.score) ? 'on' : ''} />)}</div>
       {showLabel && value && <span className="muted" style={{ fontSize: '.82rem', whiteSpace: 'nowrap' }}>{s.label}{s.crackTime ? ` · cracks in ${s.crackTime}` : ''}</span>}
     </div>

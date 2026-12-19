@@ -64,7 +64,7 @@ export async function mockInvoke(cmd: string, a: any): Promise<unknown> {
     case 'app_info':
       return { config, defaultVaultPath: 'C:\\Users\\you\\AppData\\Roaming\\com.localvault.app\\vaults\\personal.vault', vaultExists: !/[?&]fresh/.test(location.search), lockout: { locked: false, secondsLeft: 0, attemptsLeft: 15 - failures, failedSinceSuccess: failures }, helloAvailable: true, unlocked, quickPin: quick, quickHello: quick, vaultPath: 'C:\\Users\\you\\AppData\\Roaming\\com.localvault.app\\vaults\\personal.vault' };
     case 'set_config': config = a.config; return;
-    case 'vault_exists': return /personal\.vault$/.test(a.path);
+    case 'vault_exists': return /personal\.vault$/.test(a.path) && (stored !== null || !/[?&]fresh/.test(location.search));
     case 'create_vault': stored = a.initial; unlocked = true; return { recoveryKey: 'K7QM-2XPA-9RTD-LW4E-HN6B-ZC3F-YV8J-SG5U', path: a.path };
     case 'unlock':
       if (a.password !== MOCK_PASSWORD) throw wrong('Wrong password or key file');
@@ -75,7 +75,7 @@ export async function mockInvoke(cmd: string, a: any): Promise<unknown> {
     case 'quick_unlock_hello': unlocked = true; quick = false; return { data: stored, failedSinceSuccess: 0, path: '' };
     case 'hello_check': return true;
     case 'lock': unlocked = false; quick = !a.full; return;
-    case 'save': stored = a.data; return;
+    case 'save': stored = a.data; return config.backupFolder && /[?&]nousb/.test(location.search) ? `The second backup could not be saved to ${config.backupFolder}. Check that the drive is connected and has free space.` : null;
     case 'verify_master': case 'change_password': if (a.password !== undefined && a.password !== MOCK_PASSWORD) throw wrong('Wrong password or key file'); if (a.currentPassword !== undefined && a.currentPassword !== MOCK_PASSWORD) throw wrong('Wrong password or key file'); return true;
     case 'regenerate_recovery': return 'NEW1-KEY2-ABCD-EFGH-IJKL-MNOP-QRST-UVWX';
     case 'vault_meta': return { path: 'C:\\Users\\you\\AppData\\Roaming\\com.localvault.app\\vaults\\personal.vault', keyfile: false, created: Math.floor(now / 1000) - 400 * 86400, size: 48213, backupDir: 'C:\\Users\\you\\AppData\\Roaming\\com.localvault.app\\vaults\\personal-backups' };

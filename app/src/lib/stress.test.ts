@@ -4,10 +4,10 @@ import { DEFAULT_GENERATOR, mergeConfig } from './defaults';
 import { randomInt } from './random';
 import { parseCSV, toCSV } from './csv';
 import { buildEntries, parseImport } from './importers';
-import { exportCSV, exportJSON } from './exporters';
+import { exportCSV, exportJSON, exportManagerCSV } from './exporters';
 import { renderMarkdown } from './markdown';
 import { clearStrengthCache, strength } from './strength';
-import { canMoveFolder, childFolders, descendantIds, folderPath, health, matches, normalize, subtitle, withHistory, DAY } from './vaultOps';
+import { canMoveFolder, childFolders, descendantIds, folderPath, health, matches, normalize, subtitle, withHistory, isPinLike, DAY } from './vaultOps';
 import type { Entry, Field, FieldKind, Folder, VaultData } from '../types';
 
 const G = DEFAULT_GENERATOR;
@@ -325,5 +325,141 @@ describe('stress: strength cache', () => {
 describe('strength: disguised dictionary words', () => {
   it.each(['f007b411!2024', '311z4b37h!2024', '$471$f4c710n!2024', '$@7!$f4c7!0n!2024'])('%s is still weak', p => {
     expect(strength(p).score).toBeLessThanOrEqual(1);
+  });
+});
+
+describe('csv for another password manager', () => {
+  const row = (e: Entry) => parseCSV(exportManagerCSV(vault([e])))[1];
+  it('writes every password exactly as stored, and reads it back', () => {
+    for (const p of ['=abc', '+abc', '-abc', '@abc', "'=abc", "'plain", '\tabc', ' sp ', 'a"b,c', '"q"', 'l1\nl2']) {
+      const d = vault([ent({ fields: [f('Password', p, 'password')] })]);
+      expect(row(d.entries[0])[3]).toBe(p);
+      expect(val(imp(exportManagerCSV(d)).entries[0], 'Password')).toBe(p);
+    }
+  });
+  it('keeps fields without a column in the note', () => {
+    const r = row(ent({ title: 'T', notes: 'hi', tags: ['x'], fields: [f('Username', 'u'), f('Email', 'e@x.test', 'email'), f('Password', 'p', 'password'), f('PIN', '1234', 'password')] }));
+    expect(r).toEqual(['T', '', 'u', 'p', 'hi\nEmail: e@x.test\nPIN: 1234\nTags: x']);
+  });
+  it('uses the email when there is no username, and leaves out the Trash', () => {
+    expect(row(ent({ fields: [f('Email', 'e@x.test', 'email')] }))[2]).toBe('e@x.test');
+    expect(parseCSV(exportManagerCSV(vault([ent({ deletedAt: 5 })])))).toHaveLength(1);
+  });
+});
+
+describe('round 3: exports', () => {
+  const row = (e: Entry) => parseCSV(exportManagerCSV(vault([e])))[1];
+  const own = (e: Entry) => imp(exportCSV(vault([e]))).entries[0];
+  const bank = () => ent({ fields: [f('Customer ID', 'c1'), f('Username', 'bob'), f('MPIN', '4821', 'password'), f('Password', 'Real-Pw-1', 'password')] });
+
+  it('a PIN above the password never takes the password column', () => {
+    expect(row(bank())[3]).toBe('Real-Pw-1');
+    expect(row(bank())[4]).toContain('MPIN: 4821');
+    expect([val(own(bank()), 'Password'), val(own(bank()), 'MPIN')]).toEqual(['Real-Pw-1', '4821']);
+  });
+  it('a PIN on its own keeps its name', () => {
+    const e = ent({ type: 'Card', fields: [f('PIN', '4821', 'password')] });
+    expect(own(e).fields).toMatchObject([{ label: 'PIN', value: '4821', kind: 'password' }]);
+    expect(row(e).slice(3)).toEqual(['', 'PIN: 4821']);
+  });
+  it('a field named Username wins over a similar one above it', () => {
+    expect(row(bank())[2]).toBe('bob');
+  });
+  it('an address without https:// is completed for other managers, which reject it otherwise', () => {
+    const url = (v: string) => row(ent({ fields: [f('Website', v, 'url')] }))[1];
+    expect(['example.com', 'localhost:8080', 'http://a.test', 'android://x@com.app/'].map(url)).toEqual(['https://example.com', 'https://localhost:8080', 'http://a.test', 'android://x@com.app/']);
+  });
+  it('the spreadsheet CSV starts with a BOM, or Excel garbles every non-English letter', () => {
+    expect(exportCSV(vault([ent({ title: 'Café' })])).startsWith('﻿folder,')).toBe(true);
+  });
+  it('a label with a colon, or odd spacing, does not spill into the field above', () => {
+    const b = own(ent({ fields: [f('CVV', '987', 'hidden'), f('Code at 10:30', 'x'), f('  Padded', 'y')] }));
+    expect(b.fields.map(x => [x.label, x.value])).toEqual([['CVV', '987'], ['Code at 10:30', 'x'], ['Padded', 'y']]);
+  });
+  it('secret answers and extra passwords stay secret after re-import', () => {
+    const b = own(ent({ fields: [f('Answer', 'fido', 'hidden'), f('API key', 'k', 'hidden'), f('Password', 'a', 'password'), f('Admin password', 'b', 'password')] }));
+    expect(b.fields.map(x => [x.label, x.kind])).toEqual([['Password', 'password'], ['Answer', 'hidden'], ['API key', 'hidden'], ['Admin password', 'password']]);
+  });
+  it('a multi-line Address comes back as long text, so editing cannot flatten it', () => {
+    expect(own(ent({ fields: [f('Address', '1 Road\nTown', 'multiline')] })).fields[0].kind).toBe('multiline');
+  });
+});
+
+describe('round 3: imports', () => {
+  it('extra secret columns are masked', () => {
+    const e = imp('name,password,PIN,Security answer,OTPAuth,Colour\nx,p,1234,fido,otpauth://totp/x,red\n').entries[0];
+    expect(e.fields.map(x => x.kind)).toEqual(['password', 'password', 'hidden', 'hidden', 'text']);
+  });
+  it('a date in another format stays text: the date box would show it as empty', () => {
+    const e = imp('name,password,Purchase date\nx,p,31/12/2024\ny,p,2024-12-31\n').entries;
+    expect(e.map(x => x.fields[1].kind)).toEqual(['text', 'date']);
+  });
+  it('1Password 8 export is recognised and adds no "Archived: false" to every entry', () => {
+    const p = parseImport('Title,Url,Username,Password,OTPAuth,Favorite,Archived,Tags,Notes\nx,https://a.test,me,p,,true,false,,n\n');
+    expect(p.source).toBe('1Password');
+    const e = buildEntries(p, vault(), null).entries[0];
+    expect(e.fields.map(x => x.label)).toEqual(['Website', 'Username', 'Password']);
+    expect(e.favorite).toBe(true);
+  });
+  it('Bitwarden entries with several addresses get one working field each', () => {
+    const e = imp('folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp\n,,login,x,,,0,"https://a.test/p?q=1,2,https://b.test",u,p,\n').entries[0];
+    expect(e.fields.filter(x => x.kind === 'url').map(x => x.value)).toEqual(['https://a.test/p?q=1,2', 'https://b.test']);
+  });
+  it('a LastPass secure note gets no fake http://sn website', () => {
+    const e = imp('url,username,password,totp,extra,name,grouping,fav\nhttp://sn,,,,my note,Safe,Home\\Docs,0\n').entries[0];
+    expect(e).toMatchObject({ title: 'Safe', notes: 'my note', type: 'Secure note', fields: [] });
+  });
+  it('two columns mapped to Notes or Title are both kept', () => {
+    const p = parseImport('a,b,c,d\nt1,t2,n1,n2\nt1,,n1,\n');
+    p.mapping.forEach((m, i) => { m.role = i < 2 ? 'title' : 'notes'; });
+    const [x, y] = buildEntries(p, vault(), null).entries;
+    expect([x.title, x.notes, val(x, 'b')]).toEqual(['t1', 'n1\nn2', 't2']);
+    expect([y.title, y.notes]).toEqual(['t1', 'n1']);
+  });
+});
+
+describe('round 3: health, history, damaged data, notes', () => {
+  const strong = 'k7#Rq!vZ2m@Lp9$wX4';
+  it('a weak second password is reported', () => {
+    const e = ent({ passwordChangedAt: Date.now(), fields: [f('Password', strong, 'password'), f('Transaction password', 'password1', 'password')] });
+    expect(health(vault([e])).weak).toEqual([e]);
+  });
+  it('digits in "Shopping password" are a weak password, not a PIN', () => {
+    for (const l of ['Shopping password', 'Pinterest', 'Spinning club']) expect(isPinLike(f(l, '123456', 'password')), l).toBe(false);
+    for (const l of ['TPIN', 'ATMPIN', 'Pincode', 'PIN2', 'CVV2']) expect(isPinLike(f(l, '123456', 'password')), l).toBe(true);
+  });
+  it('reordering or removing passwords, or changing a PIN, does not make an old password look new', () => {
+    const [a, b, p] = [f('Password', 'a', 'password'), f('Second', 'b', 'password'), f('PIN', '1111', 'password')];
+    const e = ent({ passwordChangedAt: 5, fields: [a, b, p] });
+    for (const fields of [[b, a, p], [a, p], [a, b, { ...p, value: '2222' }]]) expect(withHistory(e, { ...e, fields }).passwordChangedAt).toBe(5);
+    const pin = ent({ passwordChangedAt: 5, fields: [p] });
+    expect(withHistory(pin, { ...pin, fields: [{ ...p, value: '2222' }] }).passwordChangedAt).toBeGreaterThan(5);
+  });
+  it('damaged activity records cannot crash Settings', () => {
+    const [a] = normalize({ audit: [{ at: 'x', type: { a: 1 }, detail: { b: 2 } }] }).audit;
+    expect([typeof a.at, typeof a.type, typeof a.detail]).toEqual(['number', 'string', 'string']);
+    expect(normalize({ audit: [{ at: 5, type: 'unlock' }] }).audit).toEqual([{ at: 5, type: 'unlock' }]);
+  });
+  it('notes never show a different number from the one typed', () => {
+    expect(renderMarkdown('4821) SBI')).toBe('<p>4821) SBI</p>');
+    expect(renderMarkdown('1. a\n\n2. b')).toContain('<p>2. b</p>');
+    expect(renderMarkdown('1. a\n2. b')).toBe('<ol><li>a</li><li>b</li></ol>');
+  });
+});
+
+describe('round 3: seeded exports', () => {
+  it('no extra field leaks into another, and no password changes in either CSV', () => {
+    const r = rng(55);
+    const kinds: FieldKind[] = ['text', 'hidden', 'multiline', 'password'];
+    for (let i = 0; i < 500; i++) {
+      const extra = Array.from({ length: r.int(6) }, (_, k) => f(['Seat 10:30', ' Odd', 'Q: A', 'PIN', ''][k], 'v' + r.text(12) + 'v', kinds[r.int(4)]));
+      const p = r.text() + 'x';
+      const d = vault([ent({ title: 'x', fields: [f('Password', p, 'password'), ...extra] })]);
+      const b = imp(exportCSV(d)).entries[0];
+      expect(b.fields.length, `case ${i}`).toBe(1 + extra.length);
+      const back = b.fields.map(x => (x.label.startsWith('Q') ? x.value.replace(/^A: /, '') : x.value));
+      expect([...back].sort(), `case ${i}`).toEqual([p, ...extra.map(x => x.value)].sort());
+      expect(val(imp(exportManagerCSV(d)).entries[0], 'Password'), `case ${i}`).toBe(p);
+    }
   });
 });

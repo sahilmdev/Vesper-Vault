@@ -1,7 +1,7 @@
 import type { Entry, Field, FieldKind, Folder, VaultData } from '../types';
 import { parseCSV, unguard } from './csv';
 import { CSV_HEADERS } from './exporters';
-import { TEMPLATES } from './templates';
+import { isSecretKind, TEMPLATES } from './templates';
 import { uid } from './random';
 import { FOLDER_COLORS } from './defaults';
 
@@ -38,7 +38,7 @@ export function detectSource(headers: string[]): string {
   if (h.startsWith('url,username,password,totp,extra,name,grouping')) return 'LastPass';
   if (h.startsWith('name,url,username,password')) return 'Chrome / Edge';
   if (h.startsWith('url,username,password,httprealm')) return 'Firefox';
-  if (h.includes('title') && h.includes('website') && h.includes('password')) return '1Password';
+  if (h.includes('title') && (h.includes('website') || h.includes('otpauth')) && h.includes('password')) return '1Password';
   if (h.includes('group') && h.includes('title') && h.includes('password')) return 'KeePass / KeePassXC';
   return 'CSV';
 }
@@ -46,7 +46,7 @@ export function detectSource(headers: string[]): string {
 export function guessRole(header: string): Role {
   const t = header.trim();
   for (const [role, re] of ALIASES) if (re.test(t)) return role;
-  return /^(type|reprompt|login_totp|totp|httprealm|formactionorigin|guid|timecreated|timelastused|timepasswordchanged|id|icon|last modified|created)$/i.test(t) ? 'ignore' : 'field';
+  return /^(type|reprompt|login_totp|totp|httprealm|formactionorigin|guid|timecreated|timelastused|timepasswordchanged|id|icon|last modified|created|archived)$/i.test(t) ? 'ignore' : 'field';
 }
 
 export function parseImport(text: string): ParsedImport {
@@ -77,15 +77,18 @@ export function parseImport(text: string): ParsedImport {
 const TEMPLATE_KINDS = new Map(TEMPLATES.flatMap(t => t.fields.map(([label, kind]) => [label.toLowerCase(), kind] as const)));
 
 /** Best guess for an extra field; anything that sounds secret stays masked. */
-const guessKind = (label: string, value: string): FieldKind =>
-  TEMPLATE_KINDS.get(label.toLowerCase())
-  ?? (value.includes('\n') ? 'multiline' : /pass|\bm?pin\b|secret|cv[vc]|seed|private|token/i.test(label) ? 'hidden' : 'text');
+function guessKind(label: string, value: string): FieldKind {
+  const known = TEMPLATE_KINDS.get(label.toLowerCase());
+  if (value.includes('\n') && !(known && isSecretKind(known))) return 'multiline'; // a one-line box would flatten it
+  if (known === 'date' && !/^\d{4}-\d\d-\d\d$/.test(value.trim())) return 'text'; // the date box would look empty
+  return known ?? (/(password|passphrase)$/i.test(label) ? 'password' : /pass|\bm?pin\b|secret|cv[vc]|seed|private|token|answer|\bkey\b|otp/i.test(label) ? 'hidden' : 'text');
+}
 
 /** Splits the "Label: value" lines that exportCSV writes. Lines that do not fit stay with the value above. */
 function splitExtra(text: string): { label: string; value: string }[] {
   const out: { label: string; value: string }[] = [];
   for (const line of text.split('\n')) {
-    const m = line.startsWith('  ') && out.length ? null : line.match(/^([^:]*): (.*)$/s);
+    const m = line.startsWith('  ') && out.length ? null : line.match(/^(.*?): (.*)$/s);
     if (m) out.push({ label: m[1], value: m[2] });
     else if (out.length) out[out.length - 1].value += '\n' + line.replace(/^ {2}/, '');
     else out.push({ label: 'Extra', value: line });
@@ -125,18 +128,22 @@ export function buildEntries(p: ParsedImport, data: VaultData, targetFolder: str
       const raw = row[i] ?? '';
       const v = raw.trim();
       switch (m.role) {
-        case 'title': title = v; break;
+        case 'title': if (!title) title = v; else add(m.header, v, 'text'); break;
         case 'username': add('Username', v, 'text'); break;
         case 'email': add('Email', v, 'email'); break;
         case 'password': add('Password', raw, 'password'); break;
-        case 'url': add('Website', v, 'url'); break;
-        case 'notes': notes = v && raw; break;
+        case 'url':
+          if (p.source === 'LastPass' && v === 'http://sn') break; // how LastPass marks a secure note
+          // Bitwarden joins several addresses with commas
+          for (const u of p.source === 'Bitwarden' ? v.split(/,(?=[a-z][a-z0-9+.-]*:\/\/)/i) : [v]) add('Website', u, 'url');
+          break;
+        case 'notes': if (v) notes = notes ? `${notes}\n${raw}` : raw; break;
         case 'folder': if (v) folderId = findOrMake(v); break;
         case 'favorite': favorite = /^(1|true|yes|y)$/i.test(v); break;
         case 'field':
           if (own && m.header === 'tags') break;
           if (own && m.header === 'extra') { if (v) for (const x of splitExtra(raw)) add(x.label, x.value, guessKind(x.label, x.value)); }
-          else add(m.header || `Column ${i + 1}`, raw, raw.includes('\n') ? 'multiline' : 'text');
+          else add(m.header || `Column ${i + 1}`, raw, guessKind(m.header, raw));
           break;
       }
     });

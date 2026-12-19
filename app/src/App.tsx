@@ -81,20 +81,26 @@ function Modals() {
 }
 
 function Unlocked() {
-  const { view, editing, search, noticeAfterUnlock, unsaved, saveError, commit } = useStore();
+  const { view, editing, search } = useStore();
   const health = view.kind === 'health' && !search.trim() && !editing;
   return (
     <main className="app">
       <Sidebar />
       {health ? <HealthView /> : <><EntryList />{editing ? <EntryEditor key={editing.id} /> : <EntryDetail />}</>}
-      {(noticeAfterUnlock || unsaved) && (
-        <div className="toasts" style={{ bottom: '5rem' }}>
-          {unsaved && <div className="toast error" role="alert"><Icon name="warn" /><span>Your latest changes are not saved: {saveError}</span><button className="link" style={{ whiteSpace: 'nowrap' }} onClick={async () => { const ok = await commit(d => d); useStore.getState().toast(ok ? 'Saved' : 'Still could not save', ok ? 'info' : 'error'); }}>Try again</button></div>}
-          {noticeAfterUnlock && <div className="toast error" onClick={() => useStore.setState({ noticeAfterUnlock: null })}><Icon name="warn" /><span>{noticeAfterUnlock}</span><Icon name="x" /></div>}
-        </div>
-      )}
     </main>
   );
+}
+
+/** Warnings that stay until dealt with. Hidden behind dialogs, which they would otherwise cover. */
+function Messages() {
+  const { phase, modal, confirmReq, noticeAfterUnlock, unsaved, saveError, commit, backupError, backupErrorHidden, openModal } = useStore();
+  const backupWarning = !!backupError && !backupErrorHidden;
+  if (phase !== 'unlocked' || modal || confirmReq || !(noticeAfterUnlock || unsaved || backupWarning)) return <Toasts />;
+  return <Toasts standing={<>
+    {unsaved && <div className="toast error" role="alert"><Icon name="warn" /><span>Your latest changes are not saved: {saveError}</span><button className="link" style={{ whiteSpace: 'nowrap' }} onClick={async () => { const ok = await commit(d => d); useStore.getState().toast(ok ? 'Saved' : 'Still could not save', ok ? 'info' : 'error'); }}>Try again</button></div>}
+    {backupWarning && <div className="toast error" role="alert"><Icon name="warn" /><span>Your changes are saved, but: {backupError}</span><button className="link" style={{ whiteSpace: 'nowrap' }} onClick={() => openModal({ kind: 'settings', tab: 'backups' })}>Backup settings</button><button className="ib plain" aria-label="Dismiss" onClick={() => useStore.setState({ backupErrorHidden: true })}><Icon name="x" /></button></div>}
+    {noticeAfterUnlock && <div className="toast error" onClick={() => useStore.setState({ noticeAfterUnlock: null })}><Icon name="warn" /><span>{noticeAfterUnlock}</span><Icon name="x" /></div>}
+  </>} />;
 }
 
 export default function App() {
@@ -114,7 +120,7 @@ export default function App() {
       {phase === 'unlocked' && <Unlocked />}
       {phase === 'unlocked' && <Modals />}
       <ConfirmHost />
-      <Toasts />
+      <Messages />
     </div>
   );
 }

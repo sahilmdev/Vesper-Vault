@@ -204,13 +204,12 @@ pub fn rewrap_password(header: &Header, dek: &[u8; 32], password: &str, keyfile:
     Ok(h)
 }
 
-/// Issues a new recovery key, invalidating the old one.
-pub fn rewrap_recovery(header: &Header, dek: &[u8; 32]) -> Result<(Header, String), VaultError> {
+/// Makes `key` the recovery key, invalidating the old one.
+pub fn rewrap_recovery(header: &Header, dek: &[u8; 32], key: &str) -> Result<Header, VaultError> {
     let mut h = header.clone();
-    let key = crypto::new_recovery_key();
-    let rk = crypto::normalize_recovery_key(&key);
+    let rk = crypto::normalize_recovery_key(key);
     h.set_slot(make_slot(SLOT_RECOVERY, rk.as_bytes(), dek, &h.kdf)?);
-    Ok((h, key))
+    Ok(h)
 }
 
 /// True when `bytes` is an intact-looking vault that has nothing to do with the open one: our data
@@ -297,9 +296,8 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (yoe + era * 400 + if m <= 2 { 1 } else { 0 }, m, d)
 }
 
-/// Creation time from a vault's header. Stable across password and recovery-key changes, so it
-/// tells apart two vaults with the same file name. None if the header cannot be read.
-fn created_of(mut src: impl Read) -> Option<u64> {
+/// Reads just the header, without the (possibly large) contents. None if it cannot be read.
+fn header_of(mut src: impl Read) -> Option<Header> {
     let mut head = [0u8; 12];
     src.read_exact(&mut head).ok()?;
     let hlen = u32::from_le_bytes(head[8..12].try_into().unwrap());
@@ -308,42 +306,94 @@ fn created_of(mut src: impl Read) -> Option<u64> {
     }
     let mut json = vec![0u8; hlen as usize];
     src.read_exact(&mut json).ok()?;
-    serde_json::from_slice::<Header>(&json).ok().map(|h| h.created)
+    serde_json::from_slice(&json).ok()
 }
 
-/// Our own "<stem>-YYYYMMDD-..." copies in `dir`: another vault whose name merely starts with
-/// the same stem (e.g. "personal-work" vs "personal") in a shared backup folder is not listed.
+/// Header of the vault file at `p`, None if it cannot be read.
+pub fn header_at(p: &Path) -> Option<Header> {
+    fs::File::open(p).ok().and_then(header_of)
+}
+
+/// Creation time from a vault's header. Stable across password and recovery-key changes, so it
+/// tells apart two vaults with the same file name.
+fn created_of(src: impl Read) -> Option<u64> {
+    header_of(src).map(|h| h.created)
+}
+
+/// The "YYYYMMDD-HHMMSS-xxxx" part of a backup's file name, None for any other file. Strict, so that
+/// "personal-work" is not taken for "personal", nor a copy the user named "personal-20260101-trip".
+/// Upper and lower case are the same, as they are to Windows.
+fn stamp_of(p: &Path, stem: &str) -> Option<String> {
+    let name = p.file_name()?.to_str()?.to_lowercase();
+    let t = name.strip_suffix(".vault")?.strip_prefix(&stem.to_lowercase())?.strip_prefix('-')?;
+    let ok = t.len() == 20
+        && t.bytes().enumerate().all(|(i, c)| match i {
+            8 | 15 => c == b'-',
+            16.. => c.is_ascii_hexdigit(),
+            _ => c.is_ascii_digit(),
+        });
+    ok.then(|| t.to_string())
+}
+
+/// Our own "<stem>-<stamp>.vault" copies in `dir`.
 fn list_backups(dir: &Path, stem: &str) -> Result<Vec<PathBuf>, VaultError> {
-    let prefix = format!("{stem}-");
-    Ok(fs::read_dir(dir)?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| {
-            p.extension().map(|x| x == "vault").unwrap_or(false)
-                && p.file_name()
-                    .and_then(|n| n.to_str())
-                    .and_then(|n| n.strip_prefix(&prefix))
-                    .map(|r| r.len() > 9 && r.as_bytes()[..8].iter().all(u8::is_ascii_digit) && r.as_bytes()[8] == b'-')
-                    .unwrap_or(false)
-        })
-        .collect())
+    Ok(fs::read_dir(dir)?.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| stamp_of(p, stem).is_some()).collect())
 }
 
 fn stem_of(file: &Path) -> &str {
     file.file_stem().and_then(|s| s.to_str()).unwrap_or("vault")
 }
 
+/// Two versions of a vault already differ in the nonce right after the header, so the start of the
+/// file settles it without reading every old backup in full on each save. Unreadable = not the same.
+fn same_contents(p: &Path, want: &[u8]) -> bool {
+    let start = &want[..want.len().min(8 * 1024)];
+    let mut head = vec![0u8; start.len()];
+    fs::File::open(p).and_then(|mut f| f.read_exact(&mut head)).is_ok() && head == start && fs::read(p).is_ok_and(|b| b == want)
+}
+
 /// Backup taken before the vault file is replaced. Does nothing when this exact file is already
 /// backed up, so saves that keep failing do not push the older versions out.
 pub fn backup_before_write(file: &Path, dir: &Path, keep: usize) -> Result<(), VaultError> {
-    if keep > 0 && dir.exists() {
+    if keep > 0 && dir.exists() && file.exists() {
         let len = fs::metadata(file)?.len();
+        let now = fs::read(file)?;
         for b in list_backups(dir, stem_of(file))? {
-            if fs::metadata(&b).map(|m| m.len() == len).unwrap_or(false) && fs::read(&b)? == fs::read(file)? {
+            if fs::metadata(&b).map(|m| m.len() == len).unwrap_or(false) && same_contents(&b, &now) {
                 return Ok(());
             }
         }
     }
     rotate_backup(file, dir, keep)
+}
+
+/// Gives every backup of this vault in `dir` the current password and recovery key, so a replaced
+/// password no longer opens old copies. Their contents stay as they were. Only headers are read
+/// for backups that are already up to date or come from another vault. Files our data key does not open belong to another
+/// vault (or are damaged) and are left alone. Returns how many could not be updated.
+///
+/// A backup that was opened and saved to (it has a backups folder of its own) is a vault in use. It
+/// is updated only while it still has the password `prev` (the vault's header before this write)
+/// had: one given a master password of its own keeps it.
+pub fn rekey_backups(file: &Path, dir: &Path, header: &Header, dek: &[u8; 32], prev: Option<&Header>) -> usize {
+    let pw = |h: &Header| h.slot(SLOT_PASSWORD).map(|s| s.salt.clone());
+    let want = serde_json::to_vec(header).ok();
+    let rekey = |p: &Path| -> Result<(), VaultError> {
+        match fs::File::open(p).map(header_of)? {
+            Some(h) if h.created == header.created && serde_json::to_vec(&h).ok() != want => {
+                if backup_dir(p).exists() && prev.is_none_or(|w| pw(w) != pw(&h)) {
+                    return Ok(());
+                }
+            }
+            _ => return Ok(()),
+        }
+        let bytes = fs::read(p)?;
+        match decrypt_with_dek(&bytes, dek) {
+            Ok((_, pt)) => write_atomic(p, header, dek, &pt),
+            Err(_) => Ok(()),
+        }
+    };
+    list_backups(dir, stem_of(file)).map(|l| l.iter().filter(|p| rekey(p).is_err()).count()).unwrap_or(0)
 }
 
 /// Copies `file` into `dir` with a timestamp and keeps only the newest `keep` copies.
@@ -367,10 +417,15 @@ pub fn rotate_backup(file: &Path, dir: &Path, keep: usize) -> Result<(), VaultEr
     // share `dir`.
     let id = created_of(bytes.as_slice());
     let mut list = list_backups(dir, stem)?;
-    list.retain(|p| *p == new || fs::File::open(p).map(|f| created_of(f) == id).unwrap_or(false));
+    // A backup with a backups folder of its own was opened and saved to: it is a vault in use now.
+    list.retain(|p| *p == new || (!backup_dir(p).exists() && fs::File::open(p).map(|f| created_of(f) == id).unwrap_or(false)));
     // Oldest first. Copies dated after the one just made come from a wrong clock and go first;
     // otherwise they would make every new backup look like the oldest one.
-    list.sort_by_key(|p| (*p <= new, p.clone()));
+    let newest = stamp_of(&new, stem);
+    list.sort_by_cached_key(|p| {
+        let t = stamp_of(p, stem);
+        (t <= newest, t)
+    });
     while list.len() > keep {
         let _ = fs::remove_file(list.remove(0));
     }
@@ -478,7 +533,8 @@ mod tests {
     #[test]
     fn regenerated_recovery_invalidates_old() {
         let v = new_vault("pw", None);
-        let (h2, newk) = rewrap_recovery(&v.header, &v.dek).unwrap();
+        let newk = crypto::new_recovery_key();
+        let h2 = rewrap_recovery(&v.header, &v.dek, &newk).unwrap();
         let bytes = encode(&h2, &v.dek, b"x").unwrap();
         assert!(open_with_recovery(&bytes, &v.recovery_key).is_err());
         assert!(open_with_recovery(&bytes, &newk).is_ok());

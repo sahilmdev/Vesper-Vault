@@ -1,14 +1,15 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { flushSaves, useStore } from '../store';
 import { api, dialogs, parseError } from '../api';
 import { FOLDER_COLORS } from '../lib/defaults';
-import { addAudit, childFolders, formatDate, normalize, relTime } from '../lib/vaultOps';
+import { addAudit, childFolders, formatDate, normalize, relTime, withHistory } from '../lib/vaultOps';
 import { buildEntries, parseImport, type ParsedImport, type Role } from '../lib/importers';
-import { exportCSV, exportJSON } from '../lib/exporters';
+import { exportCSV, exportJSON, exportManagerCSV } from '../lib/exporters';
 import { isSecretKind } from '../lib/templates';
 import type { Folder } from '../types';
 import { Icon } from './Icon';
 import { Modal, PasswordInput, Secret } from './common';
+import { toDateInput } from './EntryEditor';
 
 export function FolderDialog({ folder, parentId }: { folder?: Folder; parentId: string | null }) {
   const { closeModal, saveFolder, data } = useStore();
@@ -30,16 +31,18 @@ export function FolderDialog({ folder, parentId }: { folder?: Folder; parentId: 
 export function MoveDialog({ ids }: { ids: string[] }) {
   const { closeModal, moveEntries, data, toast } = useStore();
   if (!data) return null;
+  // closed first: after a slow save it would otherwise close whatever dialog is open by then
+  const move = async (folderId: string | null, done: string) => { closeModal(); if (await moveEntries(ids, folderId) && useStore.getState().data) toast(done); };
   const items: React.ReactNode[] = [];
   const walk = (p: string | null, depth: number) => childFolders(data.folders, p).forEach(f => {
-    items.push(<button key={f.id} className="nav" style={{ paddingLeft: `${.7 + depth * 1.05}rem` }} onClick={async () => { await moveEntries(ids, f.id); closeModal(); toast(`Moved to ${f.name}`); }}><span className="dot" style={{ background: f.color }} /><span className="name">{f.name}</span></button>);
+    items.push(<button key={f.id} className="nav" style={{ paddingLeft: `${.7 + depth * 1.05}rem` }} onClick={() => move(f.id, `Moved to ${f.name}`)}><span className="dot" style={{ background: f.color }} /><span className="name">{f.name}</span></button>);
     walk(f.id, depth + 1);
   });
   walk(null, 0);
   return (
     <Modal title={`Move ${ids.length === 1 ? 'entry' : `${ids.length} entries`} to…`} onClose={closeModal}>
       <div style={{ maxHeight: '22rem', overflowY: 'auto' }}>
-        <button className="nav" onClick={async () => { await moveEntries(ids, null); closeModal(); toast('Removed from folder'); }}><Icon name="grid" /><span className="name">No folder</span></button>
+        <button className="nav" onClick={() => move(null, 'Removed from folder')}><Icon name="grid" /><span className="name">No folder</span></button>
         {items}
       </div>
     </Modal>
@@ -73,7 +76,7 @@ export function HistoryDialog({ entryId }: { entryId: string }) {
             <button className="btn ghost sm" onClick={async () => {
               if (!(await confirm({ title: 'Restore this version?', body: 'The current version will be kept in history too.', confirmLabel: 'Restore' }))) return;
               closeModal();
-              if (await commit(d => ({ ...d, entries: d.entries.map(x => x.id !== e.id ? x : { ...x, title: h.title, fields: h.fields, notes: h.notes, updatedAt: Date.now(), history: [{ at: x.updatedAt, title: x.title, fields: x.fields, notes: x.notes }, ...x.history].slice(0, 20) }) }))) toast('Version restored');
+              if (await commit(d => ({ ...d, entries: d.entries.map(x => x.id !== e.id ? x : withHistory(x, { ...x, title: h.title, fields: h.fields, notes: h.notes, updatedAt: Date.now() })) }))) toast('Version restored');
             }}><Icon name="restore" />Restore</button>
           </div>
           {shown === i && (
@@ -168,22 +171,25 @@ export function ImportDialog() {
 
 export function ExportDialog() {
   const { closeModal, commit, toast, vaultPath, credentialError } = useStore();
-  const [kind, setKind] = useState<'encrypted' | 'csv' | 'json'>('encrypted');
+  const [kind, setKind] = useState<'encrypted' | 'manager' | 'csv' | 'json'>('encrypted');
   const [pw, setPw] = useState('');
   const [kf, setKf] = useState<string | null>(null);
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
   const plain = kind !== 'encrypted';
+  const open = useRef(true); // false once cancelled or locked, also while the password is still being checked
+  useEffect(() => { open.current = true; return () => { open.current = false; }; }, []);
   async function go() {
     if (busy || (plain && !pw)) return;
     setErr(''); setBusy(true);
     try {
       if (plain) {
         try { await api.verifyMaster(pw, kf); } catch (x) { setErr(credentialError(x)); return; }
+        if (!open.current) return;
       }
       const base = (vaultPath.split(/[\\/]/).pop() ?? 'vault').replace(/\.vault$/, '');
-      const stamp = new Date().toISOString().slice(0, 10);
-      const ext = kind === 'encrypted' ? 'vault' : kind;
+      const stamp = toDateInput(Date.now());
+      const ext = kind === 'encrypted' ? 'vault' : kind === 'manager' ? 'csv' : kind;
       const dest = await dialogs.saveFile('Export to…', `${base}-${stamp}.${ext}`, [{ name: ext.toUpperCase(), extensions: [ext] }]);
       if (!dest) return;
       // read now, not before the file dialog: the vault may have locked while it was open
@@ -195,11 +201,11 @@ export function ExportDialog() {
         if (useStore.getState().unsaved && !(await commit(d => d))) return;
         await api.exportEncrypted(dest);
       }
-      else await api.writeTextFile(dest, kind === 'csv' ? exportCSV(data) : exportJSON(data));
-      await commit(d => addAudit(d, 'export', kind));
+      else await api.writeTextFile(dest, kind === 'manager' ? exportManagerCSV(data) : kind === 'csv' ? exportCSV(data) : exportJSON(data));
+      await commit(d => addAudit(d, 'export', kind === 'manager' ? 'csv for another password manager' : kind));
       toast(plain ? 'Exported. Delete the file when you are done with it.' : 'Encrypted copy saved');
-      closeModal();
-    } catch (x) { const p = parseError(x); setErr(p.message); }
+      if (open.current) closeModal();
+    } catch (x) { const p = parseError(x); if (open.current) setErr(p.message); else toast(`Export failed: ${p.message}`, 'error'); }
     finally { setBusy(false); }
   }
   return (
@@ -207,7 +213,8 @@ export function ExportDialog() {
       footer={<><button className="btn ghost" onClick={closeModal}>Cancel</button><button className="btn primary" onClick={go} disabled={busy || (plain && !pw)}>{busy ? <span className="spin" /> : 'Export…'}</button></>}>
       <div className="stack">
         <button className={`opt ${kind === 'encrypted' ? 'on' : ''}`} onClick={() => setKind('encrypted')}><Icon name="lock" /><div><b>Encrypted vault copy</b><span>Safe to store anywhere. Opens with the same master password.</span></div></button>
-        <button className={`opt ${kind === 'csv' ? 'on' : ''}`} onClick={() => setKind('csv')}><Icon name="file" /><div><b>CSV (unencrypted)</b><span>For spreadsheets or moving to another password manager.</span></div></button>
+        <button className={`opt ${kind === 'manager' ? 'on' : ''}`} onClick={() => setKind('manager')}><Icon name="key" /><div><b>CSV for another password manager (unencrypted)</b><span>Every password exactly as it is. Import it as a Chrome CSV. Do not open it in Excel.</span></div></button>
+        <button className={`opt ${kind === 'csv' ? 'on' : ''}`} onClick={() => setKind('csv')}><Icon name="file" /><div><b>CSV for spreadsheets (unencrypted)</b><span>All columns. Values that look like formulas get an apostrophe in front so Excel does not run them.</span></div></button>
         <button className={`opt ${kind === 'json' ? 'on' : ''}`} onClick={() => setKind('json')}><Icon name="file" /><div><b>JSON (unencrypted)</b><span>Everything, including notes and attachments. Re-importable here.</span></div></button>
         {plain && (<>
           <div className="banner"><Icon name="warn" />Anyone who gets this file can read all your passwords.</div>

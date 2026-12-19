@@ -176,9 +176,8 @@ impl Tracker {
     }
 
     pub fn with_mirror(dir: &Path, mirror: Option<String>) -> Self {
-        let mut t = Tracker { dir: dir.to_path_buf(), mem: Lockout::default(), mono_until: None, mirror };
-        t.mem = t.load_all();
-        t
+        // the copies on disk are read by `sync`, before every check and every change
+        Tracker { dir: dir.to_path_buf(), mem: Lockout::default(), mono_until: None, mirror }
     }
 
     fn load_mirror(&self) -> Lockout {
@@ -187,12 +186,6 @@ impl Tracker {
             .and_then(crate::platform::mirror_read)
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default()
-    }
-
-    fn load_all(&self) -> Lockout {
-        let mut l = load(&self.dir);
-        merge(&mut l, &self.load_mirror());
-        l
     }
 
     fn persist(&self) {
@@ -205,8 +198,13 @@ impl Tracker {
     fn sync(&mut self, now: u64, inst: Instant) {
         let disk = load(&self.dir);
         let reg = self.load_mirror();
-        merge(&mut self.mem, &reg);
-        merge(&mut self.mem, &disk);
+        for copy in [&reg, &disk] {
+            // an expired lockout ends only the copy it is in: merged first, a forged one would
+            // clear the failures counted in the others
+            let mut c = copy.clone();
+            c.refresh(now);
+            merge(&mut self.mem, &c);
+        }
         if let Some(t) = self.mem.locked_until {
             if t > now.saturating_add(LOCKOUT_SECS) {
                 self.mem.locked_until = Some(now.saturating_add(LOCKOUT_SECS));

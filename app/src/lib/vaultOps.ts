@@ -39,10 +39,12 @@ export function canMoveFolder(folders: Folder[], id: string, newParent: string |
 }
 
 /** PINs / CVVs are short by design, so they are not judged as weak passwords. */
-export const isPinLike = (f: Field) => /\b(m?pin|upi pin|cvv|cvc|otp)\b/i.test(f.label) || (/^\d{3,8}$/.test(f.value) && /pin|cvv/i.test(f.label));
+export const isPinLike = (f: Field) => /\b(m?pin|upi pin|cvv|cvc|otp)\b/i.test(f.label) || (/^\d{3,8}$/.test(f.value) && /pin(code|\d*)\b|cvv/i.test(f.label));
 
-export const primaryPassword = (e: Entry): Field | undefined =>
-  e.fields.find(f => f.kind === 'password' && f.value && !isPinLike(f)) ?? undefined;
+/** The passwords of an entry that are judged: filled in, and not a PIN. */
+export const realPasswords = (e: Entry): Field[] => e.fields.filter(f => f.kind === 'password' && f.value && !isPinLike(f));
+
+export const primaryPassword = (e: Entry): Field | undefined => realPasswords(e)[0];
 
 const SUBTITLE_LABELS = /^(user(name)?|e-?mail|login|account( number)?|customer id|card number|network name|host|email)$/i;
 
@@ -81,14 +83,13 @@ export interface Health {
 export function health(d: VaultData, now = Date.now()): Health {
   const entries = live(d);
   const withPw = entries.filter(e => primaryPassword(e));
-  const weak = withPw.filter(e => strength(primaryPassword(e)!.value).score <= 2);
+  const weak = withPw.filter(e => realPasswords(e).some(f => strength(f.value).score <= 2));
   const counts = new Map<string, number>();
-  const reusable = (f: Field) => f.kind === 'password' && !!f.value && !isPinLike(f);
-  for (const e of entries) for (const f of e.fields) if (reusable(f)) counts.set(f.value, (counts.get(f.value) ?? 0) + 1);
+  for (const e of entries) for (const f of realPasswords(e)) counts.set(f.value, (counts.get(f.value) ?? 0) + 1);
   const reusedIds = new Set<string>();
   // A password counts as reused if it appears in two or more password fields anywhere,
   // including two fields of the same entry (e.g. login and transaction password).
-  for (const e of entries) if (e.fields.some(f => reusable(f) && (counts.get(f.value) ?? 0) > 1)) reusedIds.add(e.id);
+  for (const e of entries) if (realPasswords(e).some(f => (counts.get(f.value) ?? 0) > 1)) reusedIds.add(e.id);
   const reused = entries.filter(e => reusedIds.has(e.id));
   const old = withPw.filter(e => now - (e.passwordChangedAt ?? e.createdAt) > 365 * DAY);
   const expiring = entries.filter(e => e.expiresAt && e.expiresAt - now < 30 * DAY);
@@ -132,10 +133,12 @@ export function formatBytes(n: number) {
 export function withHistory(prev: Entry, next: Entry): Entry {
   const changed = prev.title !== next.title || prev.notes !== next.notes || JSON.stringify(prev.fields) !== JSON.stringify(next.fields);
   if (!changed) return next;
-  const passwords = (e: Entry) => e.fields.filter(f => f.kind === 'password' && f.value).map(f => f.value).join('\u0000');
+  // only a new value counts: not reordering or removing, and not a PIN unless the entry has nothing else
+  const judged = primaryPassword(next) ? realPasswords(next) : next.fields.filter(f => f.kind === 'password' && f.value);
+  const before = new Set(prev.fields.map(f => f.value));
   return {
     ...next,
-    passwordChangedAt: passwords(prev) !== passwords(next) ? Date.now() : next.passwordChangedAt,
+    passwordChangedAt: judged.some(f => !before.has(f.value)) ? Date.now() : next.passwordChangedAt,
     history: [{ at: prev.updatedAt, title: prev.title, fields: prev.fields, notes: prev.notes }, ...prev.history].slice(0, 20),
   };
 }
@@ -197,7 +200,7 @@ export function normalize(raw: any): VaultData {
     version: 1,
     createdAt: time(d.createdAt) ?? now,
     settings: d.settings && typeof d.settings === 'object' && !Array.isArray(d.settings) ? d.settings : {},
-    audit: objs(d.audit) as AuditEvent[],
+    audit: objs(d.audit).map((a): AuditEvent => ({ at: time(a.at) ?? 0, type: str(a.type), ...(a.detail === undefined || a.detail === null ? {} : { detail: str(a.detail) }) })),
     folders,
     entries: objs(d.entries).map((e): Entry => {
       const attachmentId = idMaker();
