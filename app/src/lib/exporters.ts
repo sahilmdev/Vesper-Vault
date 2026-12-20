@@ -32,7 +32,8 @@ export function exportCSV(d: VaultData): string {
   const titles = new Map(d.entries.map(e => [e.id, e.title]));
   for (const e of live(d)) {
     const { username, email, password, url, rest } = split(e);
-    const extra = rest.map(f => `${f.label.replace(/\s+/g, ' ').trim()}: ${(f.kind === 'link' ? titles.get(f.value) ?? '' : f.value).replace(/\n/g, '\n  ')}`).join('\n');
+    // "\" and ": " inside a label are escaped, so the importer splits label and value at the right place
+    const extra = rest.map(f => `${f.label.replace(/\s+/g, ' ').trim().replace(/\\/g, '\\\\').replace(/: /g, '\\: ')}: ${(f.kind === 'link' ? titles.get(f.value) ?? '' : f.value).replace(/\n/g, '\n  ')}`).join('\n');
     rows.push([folderPath(d.folders, e.folderId), e.title, e.type, username, email, password, url, e.notes, extra, e.tags.join(', '), e.favorite ? '1' : '']);
   }
   return '\uFEFF' + toCSV(rows); // without the BOM Excel garbles every non-English letter

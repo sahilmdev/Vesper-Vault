@@ -1,6 +1,6 @@
 import { useEffect } from 'react';
-import { useStore } from './store';
-import { onBackendEvent } from './api';
+import { hasUnsaved, useStore } from './store';
+import { api, onBackendEvent } from './api';
 import { FONTS, MONO_FONTS } from './lib/defaults';
 import { LockScreen } from './components/LockScreen';
 import { Setup } from './components/Setup';
@@ -53,6 +53,30 @@ function useLocking() {
       offs.forEach(p => p.then(off => off()).catch(() => {}));
     };
   }, [phase]);
+}
+
+/** Events from Rust that matter in every phase. */
+function useBackendEvents() {
+  useEffect(() => {
+    // Rust locked by itself (frozen window, idle, sleep, quick-lock time limit): follow it, or
+    // refresh the lock screen so it stops offering a PIN / Windows Hello that no longer works
+    const offs = [
+      onBackendEvent('backend-lock', () => {
+        const s = useStore.getState();
+        if (s.phase === 'unlocked') { s.lockNow(true); s.toast('Locked after inactivity'); }
+        else s.refreshInfo().catch(() => {});
+      }),
+      // quit from the tray or by closing the window while there are unsaved changes
+      onBackendEvent('exit-requested', () => { useStore.getState().quitApp(); }),
+    ];
+    // keep Rust told whether quitting now would lose something
+    let last = false;
+    const unsub = useStore.subscribe(s => {
+      const now = hasUnsaved(s);
+      if (now !== last) { last = now; api.setUnsaved(now).catch(() => {}); }
+    });
+    return () => { unsub(); offs.forEach(p => p.then(off => off()).catch(() => {})); };
+  }, []);
 }
 
 function useWebviewHardening() {
@@ -108,6 +132,7 @@ export default function App() {
   const density = useStore(s => s.config.density);
   useAppearance();
   useLocking();
+  useBackendEvents();
   useWebviewHardening();
   useEffect(() => { useStore.getState().boot().catch(e => useStore.getState().toast(String(e), 'error')); }, []);
 

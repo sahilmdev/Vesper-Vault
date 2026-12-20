@@ -72,6 +72,8 @@ interface State {
   lockNow(full: boolean): Promise<void>;
   /** Lock chosen by the user inside the window: asks first if something would be lost. */
   requestLock(full: boolean): Promise<void>;
+  /** Quit chosen by the user (Settings, tray, window close): asks first if something would be lost. */
+  quitApp(): Promise<void>;
   /** Resolves to true only if the change really reached the vault file. */
   commit(fn: (d: VaultData) => VaultData): Promise<boolean>;
   /** Resolves to false if the user chose to keep editing. */
@@ -118,6 +120,10 @@ let locking: Promise<void> = Promise.resolve();
 /** Resolves once a lock in progress has reached the backend. Unlocking before that would let the
  *  late "lock" call wipe the new session while the UI shows the vault as open. */
 export const flushLock = () => locking;
+
+/** Activity is passed on to Rust at most this often (its backstop auto-lock allows a minute of slack). */
+const TOUCH_EVERY_MS = 15000;
+let lastTouch = 0;
 
 const idleExpired = (s: State) => s.phase === 'unlocked' && s.config.autoLockMinutes > 0 && Date.now() - s.lastActivity > s.config.autoLockMinutes * 60000;
 
@@ -169,6 +175,8 @@ export const useStore = create<State>((set, get) => ({
   opened(dataJson, path, failedSince = 0) {
     let data: VaultData;
     try { data = normalize(JSON.parse(dataJson)); } catch { get().toast('Vault data could not be read', 'error'); api.lock(true).catch(() => {}); return; }
+    // the setup / recovery screen unmounts only after phase is 'unlocked', so its own cleanup keeps the new master password
+    clearStrengthCache();
     const notice = failedSince > 0 ? `${failedSince} wrong unlock attempt${failedSince === 1 ? '' : 's'} since you last opened the vault.` : null;
     set({ data, phase: 'unlocked', vaultPath: path || get().vaultPath, lastActivity: Date.now(), selectedId: null, multi: [], editing: null, editDirty: false, modal: null, revealAll: false, search: '', noticeAfterUnlock: notice, unsaved: false, backupError: '', backupErrorHidden: false, view: { kind: 'all' } });
     get().commit(d => addAudit(d, 'unlock', failedSince ? `${failedSince} failed attempts before` : undefined));
@@ -186,6 +194,16 @@ export const useStore = create<State>((set, get) => ({
       if (!ok) return;
     }
     await get().lockNow(full);
+  },
+
+  async quitApp() {
+    if (get().phase === 'unlocked') {
+      await get().requestLock(true);
+      if (get().phase === 'unlocked') { api.setUnsaved(hasUnsaved(get())).catch(() => {}); return; } // chose to keep editing
+    }
+    await flushLock(); // pending saves land before the process ends
+    await api.clearClipboard().catch(() => {});
+    await api.quit();
   },
 
   lockNow(full) {
@@ -376,7 +394,9 @@ export const useStore = create<State>((set, get) => ({
     // Timers are paused during sleep and throttled in a hidden window, so the first mouse move after a
     // long absence can arrive before the auto-lock timer: it must lock, not restart the countdown.
     if (idleExpired(get())) { get().lockNow(true); get().toast('Locked after inactivity'); return; }
-    set({ lastActivity: Date.now() });
+    const now = Date.now();
+    set({ lastActivity: now });
+    if (now - lastTouch > TOUCH_EVERY_MS) { lastTouch = now; api.touch().catch(() => {}); }
   },
   checkIdle() { if (idleExpired(get())) get().activity(); },
   async copy(text, label, entryId) {
@@ -391,6 +411,9 @@ export const useStore = create<State>((set, get) => ({
   },
 }));
 
+
+/** Changes that exist only in the window: a failed save, or an entry being edited. */
+export const hasUnsaved = (s: Pick<State, 'unsaved' | 'editing' | 'editDirty'>) => s.unsaved || (!!s.editing && s.editDirty);
 
 /** Ask before discarding unsaved edits in the entry editor. */
 function leaveEdit(get: () => State): Promise<boolean> {

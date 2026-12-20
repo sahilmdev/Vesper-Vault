@@ -21,10 +21,14 @@ vi.mock('./api', () => ({
     appInfo: vi.fn(async () => ({})),
     setConfig: vi.fn(async () => {}),
     copySecret: vi.fn(async () => {}),
+    touch: vi.fn(async () => { log.push('touch'); }),
+    setUnsaved: vi.fn(async (u: boolean) => { log.push('unsaved:' + u); }),
+    clearClipboard: vi.fn(async () => { log.push('clear'); }),
+    quit: vi.fn(async () => { log.push('quit'); }),
   },
 }));
 
-const { useStore, flushLock } = await import('./store');
+const { useStore, flushLock, hasUnsaved } = await import('./store');
 const S = () => useStore.getState();
 const tick = () => new Promise(r => setTimeout(r, 0));
 const entry = (id: string, p: Partial<Entry> = {}): Entry => ({ id, folderId: null, title: id, type: 'Login', fields: [], notes: '', tags: [], favorite: false, attachments: [], history: [], createdAt: 1, updatedAt: 1, ...p });
@@ -287,5 +291,68 @@ describe('selection', () => {
     expect(await S().moveEntries(['a'], 'f')).toBe(true);
     auto = 'fail';
     expect(await S().moveEntries(['a'], 'g')).toBe(false);
+  });
+});
+
+describe('opening a vault', () => {
+  it('drops a master password typed on the setup or recovery screen from the strength cache', async () => {
+    const { strength, peekStrength } = await import('./lib/strength');
+    useStore.setState({ phase: 'locked', data: null });
+    strength('fake-master-PW-123');
+    S().opened(JSON.stringify({ version: 1, createdAt: 0, settings: {}, audit: [], folders: [], entries: [] }), 'C:/x.vault');
+    expect(peekStrength('fake-master-PW-123')).toBeUndefined();
+  });
+});
+
+describe('quitting (Settings, tray Quit, closing the window)', () => {
+  it('quits straight away when nothing would be lost, saving first', async () => {
+    await S().quitApp();
+    expect(log.filter(x => x !== 'save' && x !== 'touch')).toEqual(['lock:true', 'clear', 'quit']);
+  });
+  it('asks about a failed save, and keeping the vault open cancels the quit and re-arms the question', async () => {
+    useStore.setState({ unsaved: true });
+    const q = S().quitApp();
+    await tick();
+    expect(S().confirmReq?.title).toMatch(/without saving/);
+    S().confirmReq!.resolve(false);
+    await q;
+    expect(log).not.toContain('quit');
+    expect(log).toContain('unsaved:true');
+    expect(S().phase).toBe('unlocked');
+  });
+  it('asks about an edited entry, and "lock anyway" quits', async () => {
+    S().startEdit('a');
+    useStore.setState({ editDirty: true });
+    const q = S().quitApp();
+    await tick();
+    S().confirmReq!.resolve(true);
+    await q;
+    expect(log[log.length - 1]).toBe('quit');
+  });
+  it('quits from the lock screen without asking', async () => {
+    await S().lockNow(true);
+    log.length = 0;
+    await S().quitApp();
+    expect(log).toEqual(['clear', 'quit']);
+  });
+  it('counts a failed save or a dirty editor as unsaved', () => {
+    expect(hasUnsaved({ unsaved: false, editing: null, editDirty: false })).toBe(false);
+    expect(hasUnsaved({ unsaved: true, editing: null, editDirty: false })).toBe(true);
+    expect(hasUnsaved({ unsaved: false, editing: entry('a'), editDirty: true })).toBe(true);
+    expect(hasUnsaved({ unsaved: false, editing: entry('a'), editDirty: false })).toBe(false);
+  });
+});
+
+describe('activity is passed to the Rust backstop auto-lock', () => {
+  it('at most once per 15 seconds', () => {
+    const now = vi.spyOn(Date, 'now');
+    let t = 10_000_000;
+    now.mockImplementation(() => t);
+    log.length = 0;
+    S().activity(); t += 5000; S().activity(); t += 5000; S().activity();
+    expect(log.filter(x => x === 'touch')).toHaveLength(1);
+    t += 16000; S().activity();
+    expect(log.filter(x => x === 'touch')).toHaveLength(2);
+    now.mockRestore();
   });
 });

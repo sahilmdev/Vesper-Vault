@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { flushLock, flushSaves, useStore } from '../store';
+import { flushSaves, useStore } from '../store';
 import { api, dialogs, parseError, setAutostart } from '../api';
 import { FONTS, MONO_FONTS } from '../lib/defaults';
 import { addAudit, formatBytes, formatDate, relTime } from '../lib/vaultOps';
@@ -119,7 +119,7 @@ function Unlock() {
           if (await commit(d => ({ ...d, settings: { ...d.settings, helloEnabled: v } }))) toast(v ? 'Windows Hello enabled' : 'Windows Hello disabled');
         }} />
       </Row>
-      <Row title="PIN" desc={hasPin ? 'A PIN is set.' : '4–12 digits for quick re-unlock.'}>
+      <Row title="PIN" desc={hasPin ? 'A PIN is set.' : '6–12 digits for quick re-unlock.'}>
         {hasPin ? <button className="btn ghost sm" onClick={async () => { if (!(await confirm({ title: 'Remove PIN?', body: 'You will need your master password (or Windows Hello, if enabled) to unlock after locking.', confirmLabel: 'Remove PIN', danger: true }))) return; if (await commit(d => ({ ...d, settings: { ...d.settings, pinHash: undefined } }))) toast('PIN removed'); }}>Remove PIN</button> : (
           <form className="row" onSubmit={async e => {
             e.preventDefault();
@@ -133,7 +133,7 @@ function Unlock() {
           }}>
             <input className="input mono" style={{ width: '8rem' }} type="password" inputMode="numeric" placeholder="New PIN" aria-label="New PIN" value={pin} maxLength={12} onChange={e => setPin(e.target.value.replace(/\D/g, ''))} />
             <input className="input mono" style={{ width: '8rem' }} type="password" inputMode="numeric" placeholder="Repeat PIN" aria-label="Repeat PIN" value={pin2} maxLength={12} onChange={e => setPin2(e.target.value.replace(/\D/g, ''))} />
-            <button className="btn primary sm" disabled={pin.length < 4 || pin2.length < 4 || pinBusy}>Set PIN</button>
+            <button className="btn primary sm" disabled={pin.length < 6 || pin2.length < 6 || pinBusy}>Set PIN</button>
           </form>
         )}
       </Row>
@@ -294,14 +294,7 @@ function Backups() {
 }
 
 function General() {
-  const { config, setConfig, requestLock, toast } = useStore();
-  async function quit() {
-    await requestLock(true);
-    if (useStore.getState().phase !== 'locked') return; // chose to keep editing
-    await flushLock(); // pending saves land before the process ends
-    await api.clearClipboard().catch(() => {});
-    await api.quit();
-  }
+  const { config, setConfig, quitApp: quit, requestLock, toast } = useStore();
   return (<>
     <div className="sgroup"><h4>Windows</h4>
       <Row title="Start with Windows"><Switch on={config.startWithWindows} onChange={async v => { try { await setAutostart(v); setConfig({ startWithWindows: v }); } catch (e) { toast(parseError(e).message, 'error'); } }} /></Row>

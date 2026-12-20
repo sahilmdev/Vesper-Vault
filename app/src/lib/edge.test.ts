@@ -374,3 +374,54 @@ describe('reuse inside one entry', () => {
     expect(health(vault([e])).reused).toEqual([]);
   });
 });
+
+describe('withHistory password change date', () => {
+  it('a new password equal to another (non-password) field value still counts as changed', () => {
+    const p = normalize({ entries: [{ id: 'e', title: 'T', passwordChangedAt: 1, fields: [{ id: 'u', label: 'Username', value: 'Secret!Pass9', kind: 'text' }, { id: 'p', label: 'Password', value: 'old', kind: 'password' }] }] }).entries[0];
+    const n = { ...p, fields: [p.fields[0], { ...p.fields[1], value: 'Secret!Pass9' }] };
+    expect(withHistory(p, n).passwordChangedAt).toBeGreaterThan(1);
+  });
+});
+
+describe('own CSV round trip keeps labels and logins exact', () => {
+  it('a label containing ": " or a backslash comes back whole', () => {
+    const d = vault([ent({ title: 'Q', fields: [{ id: 'a', label: 'Q: first pet', value: 'Rex: the dog', kind: 'text' }, { id: 'b', label: 'C:\\dir\\', value: 'v', kind: 'text' }, { id: 'c', label: 'x\\: y', value: 'w', kind: 'text' }] })]);
+    const { entries } = buildEntries(parseImport(exportCSV(d)), vault([]), null);
+    const f = entries[0].fields;
+    expect(f.find(x => x.value === 'Rex: the dog')?.label).toBe('Q: first pet');
+    expect(f.find(x => x.value === 'v')?.label).toBe('C:\\dir\\');
+    expect(f.find(x => x.value === 'w')?.label).toBe('x\\: y');
+  });
+  it('older exports without escaping still import', () => {
+    const csv = 'folder,title,type,username,email,password,url,notes,extra,tags,favorite\n,T,Login,,,,,,"PIN: 1234\nC:\\path: v",,\n';
+    const { entries } = buildEntries(parseImport(csv), vault([]), null);
+    expect(entries[0].fields.map(x => [x.label, x.value])).toEqual([['PIN', '1234'], ['C:\\path', 'v']]);
+  });
+  it('spaces around a username or email are kept', () => {
+    const d = vault([ent({ title: 'S', fields: [{ id: 'u', label: 'Username', value: '  bob ', kind: 'text' }, { id: 'e', label: 'Email', value: ' a@x.test', kind: 'email' }, pw('FakePw9!')] })]);
+    const { entries } = buildEntries(parseImport(exportCSV(d)), vault([]), null);
+    expect(entries[0].fields.find(x => x.label === 'Username')?.value).toBe('  bob ');
+    expect(entries[0].fields.find(x => x.label === 'Email')?.value).toBe(' a@x.test');
+  });
+});
+
+describe('extra column escaping', () => {
+  const oldCsv = (extra: string) => `${['folder', 'title', 'type', 'username', 'email', 'password', 'url', 'notes', 'extra', 'tags', 'favorite'].join(',')}\r\n,T,Login,,,,,,"${extra}",,\r\n`;
+  const fieldsOf = (csv: string) => buildEntries(parseImport(csv), vault([]), null).entries[0].fields.map(f => [f.label, f.value]);
+  it('round trips labels with backslashes, ": ", trailing ":" and unicode', () => {
+    for (const label of ['a\\', 'C:\\path', 'x: y', 'x:', 'a\\: b', '\\\\', 'é😀 עברית', 'k\\\\: v']) {
+      const d = vault([ent({ fields: [{ id: uid(), label, value: 'v: w\n  x', kind: 'text' }] })]);
+      expect(fieldsOf(exportCSV(d))).toEqual([[label, 'v: w\n  x']]);
+    }
+  });
+  it('reads exports made before escaping, including a label ending in a backslash', () => {
+    expect(fieldsOf(oldCsv('C:\\path: v'))).toEqual([['C:\\path', 'v']]);
+    expect(fieldsOf(oldCsv('dir\\: v'))).toEqual([['dir\\', 'v']]);
+  });
+  it('whitespace-only usernames add no field; spaces in real ones are kept', () => {
+    const csv = 'name,url,username,password\r\nA,https://a.com,"  ",pw\r\nB,https://a.com," bob ",pw\r\n';
+    const es = buildEntries(parseImport(csv), vault([]), null).entries;
+    expect(es[0].fields.some(f => f.label === 'Username')).toBe(false);
+    expect(es[1].fields.find(f => f.label === 'Username')?.value).toBe(' bob ');
+  });
+});

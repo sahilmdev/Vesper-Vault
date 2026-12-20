@@ -88,8 +88,13 @@ function guessKind(label: string, value: string): FieldKind {
 function splitExtra(text: string): { label: string; value: string }[] {
   const out: { label: string; value: string }[] = [];
   for (const line of text.split('\n')) {
-    const m = line.startsWith('  ') && out.length ? null : line.match(/^(.*?): (.*)$/s);
-    if (m) out.push({ label: m[1], value: m[2] });
+    // the label ends at the first ": " not escaped as "\: " (exports before the escaping have no "\:")
+    const cont = line.startsWith('  ') && out.length;
+    const m = cont ? null : line.match(/^((?:[^\\]|\\.)*?): (.*)$/s);
+    // an older export with a label ending in "\" has "\: " there: fall back to the first plain ": "
+    const old = cont || m ? null : line.match(/^(.*?): (.*)$/s);
+    if (m) out.push({ label: m[1].replace(/\\(\\|: )/g, '$1'), value: m[2] });
+    else if (old) out.push({ label: old[1], value: old[2] });
     else if (out.length) out[out.length - 1].value += '\n' + line.replace(/^ {2}/, '');
     else out.push({ label: 'Extra', value: line });
   }
@@ -129,8 +134,9 @@ export function buildEntries(p: ParsedImport, data: VaultData, targetFolder: str
       const v = raw.trim();
       switch (m.role) {
         case 'title': if (!title) title = v; else add(m.header, v, 'text'); break;
-        case 'username': add('Username', v, 'text'); break;
-        case 'email': add('Email', v, 'email'); break;
+        // kept exactly, like passwords: spaces can be part of a login
+        case 'username': add('Username', raw, 'text'); break;
+        case 'email': add('Email', raw, 'email'); break;
         case 'password': add('Password', raw, 'password'); break;
         case 'url':
           if (p.source === 'LastPass' && v === 'http://sn') break; // how LastPass marks a secure note

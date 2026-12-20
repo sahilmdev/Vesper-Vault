@@ -7,8 +7,9 @@ use crypto::{KdfParams, Key};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
@@ -18,8 +19,27 @@ use zeroize::Zeroizing;
 const MAX_KEYFILE: u64 = 64 * 1024 * 1024;
 const MAX_ATTACHMENT: u64 = 25 * 1024 * 1024;
 const MAX_IMPORT: u64 = 20 * 1024 * 1024;
+/// Largest file unlock will read: a vault with many attachments stays far below this, while picking
+/// a huge unrelated file no longer pulls all of it into memory.
+const MAX_VAULT: u64 = 512 * 1024 * 1024;
+/// Longest the key is kept for PIN / Windows Hello after a quick lock, whatever the settings.
+const QUICK_MAX_SECS: u64 = 4 * 60 * 60;
+/// The window locks itself at the auto-lock time; Rust locks this much later as a backstop, for a
+/// window that has frozen or stopped running its timers.
+const BACKSTOP_GRACE_SECS: u64 = 60;
+/// Settings a locked window may not change: they weaken protection or send the vault elsewhere.
+const GUARDED_SETTINGS: [&str; 8] = ["backupFolder", "backupCount", "captureProtection", "autoLockMinutes", "lockOnSystemLock", "lockOnMinimize", "clipboardClearSeconds", "closeToTray"];
 
 type R<T> = Result<T, String>;
+
+/// What a file dialog was opened for. A file picked to read may not be written and the reverse,
+/// so picking a key file or an import cannot let the window overwrite it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Pick {
+    Open,
+    Save,
+    Folder,
+}
 
 /// Locks a mutex, recovering from poisoning: a panic in one command must not turn every later
 /// command (including lock/quit, which wipe the key) into a panic as well.
@@ -41,12 +61,50 @@ struct Session {
     hello_enabled: bool,
     /// new recovery key shown to the user but not in force until they say they saved it
     pending_recovery: Option<Zeroizing<String>>,
+    /// last sign of the user (unlock or activity reported by the window), for the backstop auto-lock
+    last_active: Option<Instant>,
+    /// when the quick lock started (key kept for PIN / Hello)
+    quick_since: Option<Instant>,
 }
 
 impl Session {
     fn clear(&mut self) {
         // Key is Zeroizing: dropping it wipes the bytes
         *self = Session::default();
+    }
+    /// Wipes the key but remembers which vault was open (for the lock screen).
+    fn lock_fully(&mut self) {
+        let path = self.path.take();
+        self.clear();
+        self.path = path;
+    }
+    fn mark_unlocked(&mut self) {
+        self.unlocked = true;
+        self.quick_allowed = false;
+        self.quick_since = None;
+        self.last_active = Some(Instant::now());
+    }
+    /// Backstop locking done by Rust itself, so it works even if the window has frozen or been
+    /// tampered with. Returns true if the key was wiped.
+    /// - after sleep: when "lock when Windows locks or sleeps" is on, and always for a quick-locked
+    ///   vault (a laptop stolen while asleep must not be one PIN away from open)
+    /// - unlocked and idle past the auto-lock time plus a grace period
+    /// - quick-locked for longer than the auto-lock time, and never longer than QUICK_MAX_SECS
+    fn expire(&mut self, now: Instant, auto_lock_min: u64, resumed: bool, lock_on_sleep: bool) -> bool {
+        if self.dek.is_none() {
+            return false;
+        }
+        let since = |t: Option<Instant>| t.map(|t| now.saturating_duration_since(t)).unwrap_or(Duration::MAX);
+        let auto = Duration::from_secs(auto_lock_min.saturating_mul(60));
+        let quick_cap = Duration::from_secs(QUICK_MAX_SECS);
+        let quick = !self.unlocked;
+        let expired = (resumed && (lock_on_sleep || quick))
+            || (!quick && auto_lock_min > 0 && since(self.last_active) > auto.saturating_add(Duration::from_secs(BACKSTOP_GRACE_SECS)))
+            || (quick && since(self.quick_since) > if auto_lock_min > 0 { auto.min(quick_cap) } else { quick_cap });
+        if expired {
+            self.lock_fully();
+        }
+        expired
     }
     fn absorb_settings(&mut self, payload: &[u8]) {
         // only "settings" is parsed; the entries are skipped, not copied around in memory
@@ -70,9 +128,28 @@ struct AppState {
     /// Serialises every write of the vault file (save, change password, new recovery key,
     /// recovery unlock) so a save holding a stale header cannot undo a password change.
     io: Mutex<()>,
+    /// the window has changes that are not in the vault file (failed save or an open, edited entry)
+    unsaved: AtomicBool,
+    /// a quit was turned into a question to the window; a second quit then exits regardless
+    exit_asked: AtomicBool,
+    /// Paths the user chose in a file dialog opened by Rust. The generic file commands accept only
+    /// these, so script running in the window cannot read or write files the user never picked.
+    picked: Mutex<Vec<(PathBuf, Pick)>>,
 }
 
 impl AppState {
+    fn new(config: Value, data_dir: PathBuf, tracker: Mutex<security::Tracker>) -> Self {
+        AppState {
+            session: Mutex::new(Session::default()),
+            config: Mutex::new(config),
+            data_dir,
+            tracker,
+            io: Mutex::new(()),
+            unsaved: AtomicBool::new(false),
+            exit_asked: AtomicBool::new(false),
+            picked: Mutex::new(Vec::new()),
+        }
+    }
     fn cfg_bool(&self, key: &str, default: bool) -> bool {
         lk(&self.config)[key].as_bool().unwrap_or(default)
     }
@@ -116,6 +193,33 @@ impl AppState {
             c["recentVaults"] = json!(recent);
             c["lastVault"] = json!(p);
         });
+    }
+    fn remember_pick(&self, p: &Path, kind: Pick) {
+        let mut v = lk(&self.picked);
+        v.retain(|x| x.0 != p || x.1 != kind);
+        v.push((p.to_path_buf(), kind));
+        let n = v.len();
+        if n > 16 {
+            v.drain(..n - 16);
+        }
+    }
+    /// The path must have come from a file dialog; it is used up, so one pick allows one read/write.
+    fn take_pick(&self, path: &str, kind: Pick) -> R<PathBuf> {
+        let p = PathBuf::from(path);
+        let mut v = lk(&self.picked);
+        let i = v.iter().position(|x| x.0 == p && x.1 == kind).ok_or("Choose the file again")?;
+        Ok(v.remove(i).0)
+    }
+    fn was_picked(&self, path: &str, kind: Pick) -> bool {
+        let p = PathBuf::from(path);
+        lk(&self.picked).contains(&(p, kind))
+    }
+    fn require_unlocked(&self) -> R<()> {
+        if lk(&self.session).unlocked {
+            Ok(())
+        } else {
+            Err("Vault is locked".into())
+        }
     }
     fn lockout(&self) -> security::Lockout {
         lk(&self.tracker).current(now_secs(), Instant::now())
@@ -202,7 +306,7 @@ fn read_capped(path: &str, cap: u64, what: &str) -> R<Vec<u8>> {
 
 fn read_keyfile(p: &Option<String>) -> R<Option<Vec<u8>>> {
     match p {
-        Some(p) if !p.is_empty() => read_capped(p, MAX_KEYFILE, "key file").map(Some),
+        Some(p) if !p.is_empty() => refuse_remote(p).and_then(|_| read_capped(p, MAX_KEYFILE, "key file")).map(Some),
         _ => Ok(None),
     }
 }
@@ -243,10 +347,7 @@ fn record_failure(st: &AppState, t: &mut security::Tracker, msg: &str) -> String
 fn record_failure_for(st: &AppState, t: &mut security::Tracker, target: &str, msg: &str) -> String {
     let now = now_secs();
     if t.fail_for(now, Instant::now(), target) {
-        let mut s = lk(&st.session);
-        let path = s.path.clone();
-        s.clear();
-        s.path = path;
+        lk(&st.session).lock_fully();
         return format!("LOCKED:{}", security::LOCKOUT_SECS);
     }
     format!("{msg}|{}", t.current(now, Instant::now()).status(now).attempts_left)
@@ -289,18 +390,68 @@ async fn app_info(st: State<'_, AppState>) -> R<AppInfo> {
 
 #[tauri::command]
 fn set_config(app: AppHandle, st: State<AppState>, config: Value) -> R<()> {
+    set_config_impl(&st, config)?;
+    apply_capture(&app, st.cfg_bool("captureProtection", true));
+    Ok(())
+}
+
+/// Network and device paths (\\server\share, \\?\..., \\.\...): a backup there would send the
+/// vault, and for a server the Windows login hash, to another machine on every save.
+fn is_remote_or_device(p: &str) -> bool {
+    p.replace('/', "\\").starts_with("\\\\")
+}
+
+fn set_config_impl(st: &AppState, config: Value) -> R<()> {
     if !config.is_object() {
         return Err("Invalid settings".into());
     }
-    let protect = config["captureProtection"].as_bool().unwrap_or(true);
-    let saved = st.update_config(|c| *c = config);
-    apply_capture(&app, protect);
-    saved.map_err(|e| format!("Could not save settings: {e}"))
+    let unlocked = lk(&st.session).unlocked;
+    let old_folder = lk(&st.config)["backupFolder"].as_str().unwrap_or("").to_string();
+    let new_folder = config["backupFolder"].as_str().unwrap_or("").to_string();
+    if unlocked && new_folder != old_folder && !new_folder.is_empty() {
+        if is_remote_or_device(&new_folder) {
+            return Err("Choose a folder on this PC or a USB drive, not a network location".into());
+        }
+        if !st.was_picked(&new_folder, Pick::Folder) {
+            return Err("Choose the backup folder with the Choose button".into());
+        }
+    }
+    st.update_config(|c| {
+        let old = std::mem::replace(c, config);
+        if c["lastVault"].as_str().is_some_and(is_remote_or_device) {
+            c["lastVault"] = old.get("lastVault").filter(|v| !v.as_str().is_some_and(is_remote_or_device)).cloned().unwrap_or(Value::Null);
+        }
+        if let Some(a) = c["recentVaults"].as_array_mut() {
+            a.retain(|v| !v.as_str().is_some_and(is_remote_or_device));
+        }
+        if !unlocked {
+            for k in GUARDED_SETTINGS {
+                match old.get(k) {
+                    Some(v) => c[k] = v.clone(),
+                    None => {
+                        if let Some(o) = c.as_object_mut() {
+                            o.remove(k);
+                        }
+                    }
+                }
+            }
+        }
+    })
+    .map_err(|e| format!("Could not save settings: {e}"))
 }
 
 #[tauri::command]
 fn vault_exists(path: String) -> bool {
-    Path::new(&path).is_file()
+    !is_remote_or_device(&path) && Path::new(&path).is_file()
+}
+
+/// Vault and key files must be on this PC or a drive attached to it. Touching \\server\... makes
+/// Windows send the user's login hash to that server.
+fn refuse_remote(path: &str) -> R<()> {
+    if is_remote_or_device(path) {
+        return Err("Vault and key files must be on this PC or a USB drive, not a network location".into());
+    }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -326,7 +477,7 @@ fn check_payload(data: &str) -> Result<(), ()> {
 /// the user.
 fn write_vault(st: &AppState, path: &Path, header: &Header, dek: &[u8; 32], payload: &[u8]) -> R<Option<String>> {
     let (dir, keep) = (vault::backup_dir(path), backup_count(st));
-    let extra = lk(&st.config)["backupFolder"].as_str().filter(|s| !s.is_empty()).map(PathBuf::from);
+    let extra = lk(&st.config)["backupFolder"].as_str().filter(|s| !s.is_empty() && !is_remote_or_device(s)).map(PathBuf::from);
     let mut trouble = Vec::new();
     let prev = vault::header_at(path);
     if let Err(e) = vault::backup_before_write(path, &dir, keep) {
@@ -375,6 +526,7 @@ async fn create_vault(st: State<'_, AppState>, path: String, password: String, k
 
 fn create_vault_impl(st: &AppState, path: String, password: String, keyfile: Option<String>, initial: String) -> R<Value> {
     let password = Zeroizing::new(password);
+    refuse_remote(&path)?;
     let p = PathBuf::from(&path);
     // held from the exists check to the session change: a second create or a running save waits
     let _io = lk(&st.io);
@@ -394,7 +546,7 @@ fn create_vault_impl(st: &AppState, path: String, password: String, keyfile: Opt
         s.path = Some(p.clone());
         s.header = Some(nv.header);
         s.dek = Some(nv.dek);
-        s.unlocked = true;
+        s.mark_unlocked();
         s.absorb_settings(initial.as_bytes());
     }
     st.remember_vault(&p);
@@ -408,10 +560,11 @@ async fn unlock(st: State<'_, AppState>, path: String, password: String, keyfile
 
 fn unlock_impl(st: &AppState, path: String, password: String, keyfile: Option<String>) -> R<Unlocked> {
     let password = Zeroizing::new(password);
+    refuse_remote(&path)?;
     let p = PathBuf::from(&path);
     // wait for a running save or password change: it must not finish into our new session
     let _io = lk(&st.io);
-    let bytes = std::fs::read(&p).map_err(|_| "Vault file not found".to_string())?;
+    let bytes = read_vault_file(&p)?;
     vault::read_header(&bytes).map_err(err)?;
     let kf = read_keyfile(&keyfile)?;
     let before = st.lockout().failed_for(&security::target_key(&p));
@@ -423,9 +576,12 @@ fn unlock_impl(st: &AppState, path: String, password: String, keyfile: Option<St
         s.path = Some(p.clone());
         s.header = Some(header);
         s.dek = Some(dek);
-        s.unlocked = true;
+        s.mark_unlocked();
         s.absorb_settings(&pt);
     }
+    // copied out: the config lock is not held through the disk sweep
+    let extra = lk(&st.config)["backupFolder"].as_str().filter(|x| !x.is_empty() && !is_remote_or_device(x)).map(PathBuf::from);
+    vault::clean_stale_temps(&p, extra.as_deref());
     st.remember_vault(&p);
     Ok(Unlocked { data, failed_since_success: before, path })
 }
@@ -439,9 +595,10 @@ async fn unlock_recovery(st: State<'_, AppState>, path: String, recovery_key: St
 fn unlock_recovery_impl(st: &AppState, path: String, recovery_key: String, new_password: String, new_keyfile: Option<String>) -> R<Unlocked> {
     let (recovery_key, new_password) = (Zeroizing::new(recovery_key), Zeroizing::new(new_password));
     require_password(&new_password)?;
+    refuse_remote(&path)?;
     let p = PathBuf::from(&path);
     let _io = lk(&st.io);
-    let bytes = std::fs::read(&p).map_err(|_| "Vault file not found".to_string())?;
+    let bytes = read_vault_file(&p)?;
     vault::read_header(&bytes).map_err(err)?;
     let kf = read_keyfile(&new_keyfile)?;
     let (header, dek, pt) = guarded(st, &p, || vault::open_with_recovery(&bytes, &recovery_key))?;
@@ -454,11 +611,18 @@ fn unlock_recovery_impl(st: &AppState, path: String, recovery_key: String, new_p
         s.path = Some(p.clone());
         s.header = Some(h2);
         s.dek = Some(dek);
-        s.unlocked = true;
+        s.mark_unlocked();
         s.absorb_settings(&pt);
     }
     st.remember_vault(&p);
     Ok(Unlocked { data, failed_since_success: 0, path })
+}
+
+fn read_vault_file(p: &Path) -> R<Vec<u8>> {
+    if !p.is_file() {
+        return Err("Vault file not found".into());
+    }
+    read_capped(&p.to_string_lossy(), MAX_VAULT, "vault file")
 }
 
 fn reread(st: &AppState, failed_since_success: u32) -> R<Unlocked> {
@@ -470,8 +634,7 @@ fn reread(st: &AppState, failed_since_success: u32) -> R<Unlocked> {
     let bytes = std::fs::read(&path).map_err(err)?;
     let (header, pt) = vault::decrypt_with_dek(&bytes, dek).map_err(err)?;
     s.header = Some(header);
-    s.unlocked = true;
-    s.quick_allowed = false;
+    s.mark_unlocked();
     s.absorb_settings(&pt);
     Ok(Unlocked { data: payload_string(&pt)?, failed_since_success, path: path.to_string_lossy().into() })
 }
@@ -482,7 +645,11 @@ fn quick_ready(st: &AppState, t: &mut security::Tracker) -> R<()> {
     if l.is_locked(now) {
         return Err(format!("LOCKED:{}", l.status(now).seconds_left));
     }
-    let s = lk(&st.session);
+    let auto = lk(&st.config)["autoLockMinutes"].as_u64().unwrap_or(30);
+    let mut s = lk(&st.session);
+    if !s.unlocked {
+        s.expire(Instant::now(), auto, false, false);
+    }
     if !s.quick_allowed || s.unlocked || s.dek.is_none() {
         return Err("Quick unlock is not available. Use your master password.".into());
     }
@@ -553,16 +720,44 @@ fn lock(st: State<AppState>, full: bool) {
 }
 
 fn lock_impl(st: &AppState, full: bool) {
+    // a file chosen before the lock must not become readable or writable after the next unlock
+    lk(&st.picked).clear();
     let mut s = lk(&st.session);
     // quick unlock only from a live unlocked session (never resurrected from a locked one)
     if full || !s.unlocked || (s.pin_hash.is_none() && !s.hello_enabled) {
-        let path = s.path.clone();
-        s.clear();
-        s.path = path;
+        s.lock_fully();
     } else {
         s.unlocked = false;
         s.quick_allowed = true;
+        s.quick_since = Some(Instant::now());
     }
+}
+
+/// The window reports user activity (throttled), which resets the backstop auto-lock.
+#[tauri::command]
+fn touch(st: State<AppState>) {
+    touch_impl(&st)
+}
+
+fn touch_impl(st: &AppState) {
+    let mut s = lk(&st.session);
+    if s.unlocked {
+        s.last_active = Some(Instant::now());
+    }
+}
+
+/// The window reports whether it holds changes that are not in the vault file, so quitting from
+/// the tray or closing the window can ask first.
+#[tauri::command]
+fn set_unsaved(st: State<AppState>, unsaved: bool) {
+    st.unsaved.store(unsaved, Ordering::SeqCst);
+    st.exit_asked.store(false, Ordering::SeqCst);
+}
+
+/// True if this quit should go to the window as a question instead of exiting now. A second quit
+/// while the question is pending exits anyway, so a frozen window can never block quitting.
+fn should_ask_before_exit(st: &AppState) -> bool {
+    st.unsaved.load(Ordering::SeqCst) && !st.exit_asked.swap(true, Ordering::SeqCst)
 }
 
 #[tauri::command]
@@ -696,16 +891,24 @@ fn vault_meta(st: State<AppState>) -> R<Value> {
     Ok(json!({ "path": p, "keyfile": h.keyfile, "created": h.created, "kdf": h.kdf, "size": size, "backupDir": vault::backup_dir(&p) }))
 }
 
+/// New PINs need 6 digits: with 15 tries a 4-digit PIN is guessed 1 time in 667, a 6-digit one
+/// 1 time in 66,667. PINs set earlier keep working; this applies when one is set.
+fn check_new_pin(pin: &str) -> R<()> {
+    if pin.len() < 6 || pin.len() > 12 || !pin.chars().all(|c| c.is_ascii_digit()) {
+        return Err("PIN must be 6 to 12 digits".into());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 async fn hash_pin(pin: String) -> R<String> {
-    if pin.len() < 4 || pin.len() > 12 || !pin.chars().all(|c| c.is_ascii_digit()) {
-        return Err("PIN must be 4 to 12 digits".into());
-    }
+    check_new_pin(&pin)?;
     crypto::hash_pin(&pin).map_err(err)
 }
 
 #[tauri::command]
 fn generate_keyfile(st: State<AppState>, path: String) -> R<()> {
+    st.take_pick(&path, Pick::Save)?;
     let target = checked_write_target(&path, &st.protected_paths())?;
     let mut data = b"LVAULT-KEYFILE-v1\n".to_vec();
     data.extend_from_slice(&crypto::random_bytes::<64>());
@@ -718,7 +921,9 @@ fn generate_keyfile(st: State<AppState>, path: String) -> R<()> {
 }
 
 #[tauri::command]
-fn copy_secret(text: String, clear_after: u64) -> R<()> {
+fn copy_secret(st: State<AppState>, text: String, clear_after: u64) -> R<()> {
+    // a locked window has nothing to copy; refusing stops script from swapping the clipboard
+    st.require_unlocked()?;
     let seq = platform::copy_secret(&Zeroizing::new(text))?;
     if clear_after > 0 {
         std::thread::spawn(move || {
@@ -743,18 +948,23 @@ fn clear_clipboard() {
 #[tauri::command]
 fn export_encrypted(st: State<AppState>, dest: String) -> R<()> {
     let (p, _) = current(&st)?;
+    st.take_pick(&dest, Pick::Save)?;
     let dest = checked_write_target(&dest, &st.protected_paths())?;
     std::fs::copy(p, dest).map(|_| ()).map_err(err)
 }
 
 #[tauri::command]
 fn write_text_file(st: State<AppState>, path: String, contents: String) -> R<()> {
+    st.require_unlocked()?;
+    st.take_pick(&path, Pick::Save)?;
     let target = checked_write_target(&path, &st.protected_paths())?;
     std::fs::write(target, contents).map_err(err)
 }
 
 #[tauri::command]
-fn read_text_file(path: String) -> R<String> {
+fn read_text_file(st: State<AppState>, path: String) -> R<String> {
+    st.require_unlocked()?;
+    st.take_pick(&path, Pick::Open)?;
     decode_text(read_capped(&path, MAX_IMPORT, "file")?)
 }
 
@@ -777,8 +987,10 @@ fn decode_text(b: Vec<u8>) -> R<String> {
 }
 
 #[tauri::command]
-fn read_file_base64(path: String) -> R<Value> {
+fn read_file_base64(st: State<AppState>, path: String) -> R<Value> {
     use base64::Engine;
+    st.require_unlocked()?;
+    st.take_pick(&path, Pick::Open)?;
     let b = read_capped(&path, MAX_ATTACHMENT, "attachment")?;
     let name = Path::new(&path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     Ok(json!({ "name": name, "size": b.len(), "data": base64::engine::general_purpose::STANDARD.encode(&b) }))
@@ -787,6 +999,8 @@ fn read_file_base64(path: String) -> R<Value> {
 #[tauri::command]
 fn write_file_base64(st: State<AppState>, path: String, data: String) -> R<()> {
     use base64::Engine;
+    st.require_unlocked()?;
+    st.take_pick(&path, Pick::Save)?;
     let target = checked_write_target(&path, &st.protected_paths())?;
     let b = base64::engine::general_purpose::STANDARD.decode(data).map_err(err)?;
     std::fs::write(target, b).map_err(err)
@@ -794,6 +1008,7 @@ fn write_file_base64(st: State<AppState>, path: String, data: String) -> R<()> {
 
 #[tauri::command]
 fn backups_info(st: State<AppState>) -> R<Value> {
+    st.require_unlocked()?;
     let p = lk(&st.session).path.clone().ok_or("No vault open")?;
     let dir = vault::backup_dir(&p);
     let mut files: Vec<Value> = std::fs::read_dir(&dir)
@@ -806,6 +1021,125 @@ fn backups_info(st: State<AppState>) -> R<Value> {
         .unwrap_or_default();
     files.sort_by(|a, b| b["name"].as_str().cmp(&a["name"].as_str()));
     Ok(json!({ "dir": dir, "files": files }))
+}
+
+#[derive(serde::Deserialize)]
+struct DialogFilter {
+    name: String,
+    extensions: Vec<String>,
+}
+
+/// Extensions Windows runs or follows when opened. A save pick never allows them, so hostile script
+/// cannot get a program, script or shortcut written to, say, the Startup folder.
+const RUNNABLE: [&str; 30] = [
+    "exe", "com", "bat", "cmd", "ps1", "psm1", "psd1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "scr", "msi", "msp", "lnk", "url", "pif", "cpl", "reg", "inf", "jar", "dll", "sys", "scf", "application", "appref-ms", "library-ms",
+];
+
+fn runnable(p: &Path) -> bool {
+    // Windows ignores trailing dots and spaces ("x.cmd." runs as x.cmd)
+    let name = p.file_name().map(|n| n.to_string_lossy().trim_end_matches(['.', ' ']).to_ascii_lowercase()).unwrap_or_default();
+    name.rsplit_once('.').is_some_and(|(_, ext)| RUNNABLE.contains(&ext))
+}
+
+/// File dialogs run by Rust, so it knows which paths the user really chose (see AppState::picked).
+/// kind: "open", "save" or "folder".
+#[tauri::command]
+async fn pick_path(app: AppHandle, kind: String, title: String, default_path: Option<String>, filters: Option<Vec<DialogFilter>>) -> R<Option<String>> {
+    use tauri_plugin_dialog::DialogExt;
+    let mut d = app.dialog().file().set_title(&title);
+    if let Some(w) = app.get_webview_window("main") {
+        d = d.set_parent(&w);
+    }
+    for f in filters.unwrap_or_default() {
+        let ext: Vec<&str> = f.extensions.iter().map(String::as_str).collect();
+        d = d.add_filter(&f.name, &ext);
+    }
+    let pick = match kind.as_str() {
+        "save" => Pick::Save,
+        "folder" => Pick::Folder,
+        _ => Pick::Open,
+    };
+    if let Some(dp) = default_path.filter(|s| !s.is_empty() && !is_remote_or_device(s)) {
+        let dp = PathBuf::from(dp);
+        // Only a save dialog takes a suggested folder (the vault location in setup). An open
+        // dialog pre-pointed at, say, ~/.ssh by hostile script would be one Enter from a leak.
+        if pick == Pick::Save {
+            if let Some(dir) = dp.parent().filter(|x| !x.as_os_str().is_empty()) {
+                d = d.set_directory(dir);
+            }
+            if let Some(name) = dp.file_name() {
+                d = d.set_file_name(name.to_string_lossy());
+            }
+        }
+    }
+    let chosen = tauri::async_runtime::spawn_blocking(move || match pick {
+        Pick::Save => d.blocking_save_file(),
+        Pick::Folder => d.blocking_pick_folder(),
+        Pick::Open => d.blocking_pick_file(),
+    })
+    .await
+    .map_err(err)?;
+    let Some(p) = chosen.and_then(|f| f.into_path().ok()) else {
+        return Ok(None);
+    };
+    if pick == Pick::Save && runnable(&p) {
+        return Err("Vesper Vault does not save files of that type (programs, scripts and shortcuts)".into());
+    }
+    if is_remote_or_device(&p.to_string_lossy()) {
+        return Err("Choose a location on this PC or a USB drive, not a network location".into());
+    }
+    if let Some(st) = app.try_state::<AppState>() {
+        st.remember_pick(&p, pick);
+    }
+    Ok(Some(p.to_string_lossy().into_owned()))
+}
+
+/// True if `url` is a web address stored in the open vault. Checked against the decrypted
+/// file so script in the window cannot use the browser to send data to an address of its choosing.
+fn link_in_vault(pt: &[u8], url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    if !(lower.starts_with("https://") || lower.starts_with("http://")) || url.chars().any(char::is_control) {
+        return false;
+    }
+    // Only values of web address fields ({"kind":"url","value":...}): any other stored string
+    // (a password) with https:// in front would let the window leak it as a host name.
+    fn walk(v: &Value, url: &str, bare: Option<&str>) -> bool {
+        match v {
+            Value::Object(o) => {
+                if o.get("kind").and_then(Value::as_str) == Some("url") {
+                    if let Some(s) = o.get("value").and_then(Value::as_str) {
+                        if s == url || Some(s) == bare {
+                            return true;
+                        }
+                    }
+                }
+                o.values().any(|x| walk(x, url, bare))
+            }
+            Value::Array(a) => a.iter().any(|x| walk(x, url, bare)),
+            _ => false,
+        }
+    }
+    // the window adds https:// to addresses saved without a scheme ("example.com")
+    let bare = (lower.starts_with("https://") && url.len() > 8).then(|| &url[8..]).filter(|b| !b.contains("://"));
+    serde_json::from_slice::<Value>(pt).is_ok_and(|v| walk(&v, url, bare))
+}
+
+fn check_link(st: &AppState, url: &str) -> R<()> {
+    let (_, bytes) = current(st)?;
+    let dek = lk(&st.session).dek.clone().ok_or("Vault is locked")?;
+    let (_, pt) = vault::decrypt_with_dek(&bytes, &dek).map_err(err)?;
+    if link_in_vault(&pt, url) {
+        Ok(())
+    } else {
+        Err("That link is not saved in this vault".into())
+    }
+}
+
+#[tauri::command]
+fn open_link(app: AppHandle, st: State<AppState>, url: String) -> R<()> {
+    use tauri_plugin_opener::OpenerExt;
+    check_link(&st, &url)?;
+    app.opener().open_url(url, None::<&str>).map_err(err)
 }
 
 #[tauri::command]
@@ -863,6 +1197,15 @@ fn spawn_system_watch(app: AppHandle) {
                 let _ = app.emit("system-lock", if resumed { "sleep" } else { "screen" });
             }
             was_locked = locked;
+            if let Some(st) = app.try_state::<AppState>() {
+                let (auto, on_sleep) = {
+                    let c = lk(&st.config);
+                    (c["autoLockMinutes"].as_u64().unwrap_or(30), c["lockOnSystemLock"].as_bool().unwrap_or(true))
+                };
+                if lk(&st.session).expire(Instant::now(), auto, resumed, on_sleep) {
+                    let _ = app.emit("backend-lock", ());
+                }
+            }
         }
     });
 }
@@ -884,7 +1227,7 @@ pub fn run() {
             let protect = config["captureProtection"].as_bool().unwrap_or(true);
             let start_min = config["startMinimized"].as_bool().unwrap_or(false);
             let tracker = Mutex::new(security::Tracker::new(&data_dir));
-            app.manage(AppState { session: Mutex::new(Session::default()), config: Mutex::new(config), data_dir, tracker, io: Mutex::new(()) });
+            app.manage(AppState::new(config, data_dir, tracker));
 
             let handle = app.handle().clone();
             apply_capture(&handle, protect);
@@ -910,6 +1253,11 @@ pub fn run() {
                     }
                     "quit" => {
                         if let Some(st) = app.try_state::<AppState>() {
+                            if should_ask_before_exit(&st) {
+                                show_main(app);
+                                let _ = app.emit("exit-requested", ());
+                                return;
+                            }
                             prepare_exit(&st);
                         }
                         app.exit(0);
@@ -934,6 +1282,11 @@ pub fn run() {
                         api.prevent_close();
                         let _ = window.hide();
                         let _ = app.emit("window-hidden", ());
+                        return;
+                    }
+                    if should_ask_before_exit(&st) {
+                        api.prevent_close();
+                        let _ = app.emit("exit-requested", ());
                         return;
                     }
                     prepare_exit(&st);
@@ -967,6 +1320,10 @@ pub fn run() {
             read_file_base64,
             write_file_base64,
             backups_info,
+            touch,
+            set_unsaved,
+            pick_path,
+            open_link,
             quit_app
         ])
         .run(tauri::generate_context!())
@@ -1044,6 +1401,9 @@ mod tests {
             data_dir: d.path().to_path_buf(),
             tracker: Mutex::new(security::Tracker::new(d.path())),
             io: Mutex::new(()),
+        unsaved: Default::default(),
+        exit_asked: Default::default(),
+        picked: Default::default(),
         });
         let hs: Vec<_> = (0..10)
             .map(|_| {
@@ -1068,7 +1428,7 @@ mod tests {
         assert!(!ran);
         // non-credential errors (corrupt file) are not counted
         let d2 = tempfile::tempdir().unwrap();
-        let st2 = AppState { session: Mutex::new(Session::default()), config: Mutex::new(json!({})), data_dir: d2.path().into(), tracker: Mutex::new(security::Tracker::new(d2.path())), io: Mutex::new(()) };
+        let st2 = AppState { session: Mutex::new(Session::default()), config: Mutex::new(json!({})), data_dir: d2.path().into(), tracker: Mutex::new(security::Tracker::new(d2.path())), io: Mutex::new(()), unsaved: Default::default(), exit_asked: Default::default(), picked: Default::default(), };
         let _ = guarded::<()>(&st2, Path::new("v"), || Err(VaultError::Corrupt));
         assert_eq!(st2.lockout().failures, 0);
     }
@@ -1076,7 +1436,7 @@ mod tests {
     #[test]
     fn lockout_wipes_quick_unlock_key() {
         let d = tempfile::tempdir().unwrap();
-        let st = AppState { session: Mutex::new(Session::default()), config: Mutex::new(json!({})), data_dir: d.path().into(), tracker: Mutex::new(security::Tracker::new(d.path())), io: Mutex::new(()) };
+        let st = AppState { session: Mutex::new(Session::default()), config: Mutex::new(json!({})), data_dir: d.path().into(), tracker: Mutex::new(security::Tracker::new(d.path())), io: Mutex::new(()), unsaved: Default::default(), exit_asked: Default::default(), picked: Default::default(), };
         {
             let mut s = lk(&st.session);
             s.dek = Some(zeroize::Zeroizing::new([9u8; 32]));
@@ -1110,6 +1470,9 @@ mod tests {
             data_dir: d.path().join("data"),
             tracker: Mutex::new(security::Tracker::new(d.path())),
             io: Mutex::new(()),
+        unsaved: Default::default(),
+        exit_asked: Default::default(),
+        picked: Default::default(),
         });
         {
             let mut s = lk(&st.session);
@@ -1199,7 +1562,7 @@ mod tests {
     #[test]
     fn config_garbage_does_not_panic() {
         let d = tempfile::tempdir().unwrap();
-        let st = AppState { session: Mutex::new(Session::default()), config: Mutex::new(json!([1, 2])), data_dir: d.path().join("fresh"), tracker: Mutex::new(security::Tracker::new(d.path())), io: Mutex::new(()) };
+        let st = AppState { session: Mutex::new(Session::default()), config: Mutex::new(json!([1, 2])), data_dir: d.path().join("fresh"), tracker: Mutex::new(security::Tracker::new(d.path())), io: Mutex::new(()), unsaved: Default::default(), exit_asked: Default::default(), picked: Default::default(), };
         assert!(st.cfg_bool("closeToTray", true));
         st.remember_vault(Path::new("C:/ünï/v.vault"));
         assert_eq!(lk(&st.config)["recentVaults"][0], "C:/ünï/v.vault");

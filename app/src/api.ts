@@ -57,36 +57,40 @@ export const api = {
   writeFileBase64: (path: string, data: string) => call<void>('write_file_base64', { path, data }),
   backupsInfo: () => call<{ dir: string; files: { name: string; path: string; size: number }[] }>('backups_info'),
   quit: () => call<void>('quit_app'),
+  /** Tells Rust the user is active (resets its backstop auto-lock). */
+  touch: () => call<void>('touch'),
+  /** Tells Rust whether there are changes not yet in the vault file, so a quit from the tray asks first. */
+  setUnsaved: (unsaved: boolean) => call<void>('set_unsaved', { unsaved }),
 };
 
 type Filter = { name: string; extensions: string[] };
 
+// The dialogs are opened by Rust, which remembers the chosen path: its file commands only accept
+// paths the user picked, so script in the window cannot read or write other files.
+const pick = (kind: 'open' | 'save' | 'folder', title: string, defaultPath?: string, filters?: Filter[]) =>
+  call<string | null>('pick_path', { kind, title, defaultPath: defaultPath ?? null, filters: filters ?? null });
+
 export const dialogs = {
   async openFile(title: string, filters?: Filter[]): Promise<string | null> {
     if (!isTauri) return mockDialog('open', title);
-    const { open } = await import('@tauri-apps/plugin-dialog');
-    const r = await open({ title, multiple: false, directory: false, filters });
-    return typeof r === 'string' ? r : null;
+    return pick('open', title, undefined, filters);
   },
   async openFolder(title: string): Promise<string | null> {
     if (!isTauri) return mockDialog('folder', title);
-    const { open } = await import('@tauri-apps/plugin-dialog');
-    const r = await open({ title, directory: true, multiple: false });
-    return typeof r === 'string' ? r : null;
+    return pick('folder', title);
   },
   async saveFile(title: string, defaultPath: string, filters?: Filter[]): Promise<string | null> {
     if (!isTauri) return mockDialog('save', title, defaultPath);
-    const { save } = await import('@tauri-apps/plugin-dialog');
-    return (await save({ title, defaultPath, filters })) ?? null;
+    return pick('save', title, defaultPath, filters);
   },
 };
 
-/** Opens a website in the user's normal browser. Only http(s) links are allowed. */
+/** Opens a website saved in the vault in the user's normal browser. Only http(s) links are allowed,
+ *  and Rust checks the link is stored in the open vault. */
 export async function openUrl(url: string) {
   if (!/^https?:\/\//i.test(url)) return;
   if (!isTauri) { window.open(url, '_blank', 'noopener'); return; }
-  const { openUrl: open } = await import('@tauri-apps/plugin-opener');
-  await open(url);
+  await call<void>('open_link', { url });
 }
 
 export async function setAutostart(on: boolean) {

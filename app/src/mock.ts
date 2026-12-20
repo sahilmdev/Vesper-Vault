@@ -79,7 +79,8 @@ export async function mockInvoke(cmd: string, a: any): Promise<unknown> {
     case 'verify_master': case 'change_password': if (a.password !== undefined && a.password !== MOCK_PASSWORD) throw wrong('Wrong password or key file'); if (a.currentPassword !== undefined && a.currentPassword !== MOCK_PASSWORD) throw wrong('Wrong password or key file'); return true;
     case 'regenerate_recovery': return 'NEW1-KEY2-ABCD-EFGH-IJKL-MNOP-QRST-UVWX';
     case 'vault_meta': return { path: 'C:\\Users\\you\\AppData\\Roaming\\com.localvault.app\\vaults\\personal.vault', keyfile: false, created: Math.floor(now / 1000) - 400 * 86400, size: 48213, backupDir: 'C:\\Users\\you\\AppData\\Roaming\\com.localvault.app\\vaults\\personal-backups' };
-    case 'hash_pin': return 'mock';
+    case 'hash_pin': if (!/^\d{6,12}$/.test(a.pin)) throw 'PIN must be 6 to 12 digits'; return 'mock';
+    case 'touch': case 'set_unsaved': case 'open_link': return;
     case 'copy_secret': try { await navigator.clipboard.writeText(a.text); } catch { /* preview only */ } return;
     case 'backups_info': return { dir: 'C:\\…\\personal-backups', files: [{ name: 'personal-20261209-101500-ab12.vault', path: '', size: 48100 }] };
     case 'read_text_file': return 'name,url,username,password,note\nExample,https://example.com,demo,Ex@mple-Pass-9,Imported note\n';

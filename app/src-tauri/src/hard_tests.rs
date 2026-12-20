@@ -14,6 +14,9 @@ fn state(dir: &Path) -> AppState {
         data_dir: dir.join("data"),
         tracker: Mutex::new(security::Tracker::new(&dir.join("data"))),
         io: Mutex::new(()),
+    unsaved: Default::default(),
+    exit_asked: Default::default(),
+    picked: Default::default(),
     }
 }
 
@@ -959,4 +962,336 @@ fn quick_unlock_reports_the_wrong_attempts_before_it() {
     assert_eq!(quick_unlock_pin_impl(&s, PIN.into()).unwrap().failed_since_success, 2);
     lock_impl(&s, false);
     assert_eq!(quick_unlock_pin_impl(&s, PIN.into()).unwrap().failed_since_success, 0);
+}
+
+// ---------- round 4: backstop locking, exit, IPC limits, PIN, KDF, temp files ----------
+
+fn unlocked(dir: &Path) -> (AppState, PathBuf) {
+    let s = state(dir);
+    let (p, _) = make_vault(dir, "v.vault", "pw-v", r#"{"settings":{"pinHash":"x"}}"#);
+    unlock_impl(&s, st(&p), "pw-v".into(), None).unwrap();
+    (s, p)
+}
+
+#[test]
+fn backstop_locks_an_idle_unlocked_vault_only_after_the_grace_period() {
+    let d = tempfile::tempdir().unwrap();
+    let (s, _) = unlocked(d.path());
+    let t0 = lk(&s.session).last_active.unwrap();
+    let mut ss = lk(&s.session);
+    assert!(!ss.expire(t0 + Duration::from_secs(5 * 60 + BACKSTOP_GRACE_SECS - 1), 5, false, true));
+    assert!(!ss.expire(t0 + Duration::from_secs(10 * 60 * 60), 0, false, true), "auto-lock off: no idle lock");
+    assert!(ss.expire(t0 + Duration::from_secs(5 * 60 + BACKSTOP_GRACE_SECS + 1), 5, false, true));
+    assert!(ss.dek.is_none() && !ss.unlocked && ss.path.is_some());
+}
+
+#[test]
+fn touch_resets_the_backstop_timer_but_not_while_locked() {
+    let d = tempfile::tempdir().unwrap();
+    let (s, _) = unlocked(d.path());
+    let before = lk(&s.session).last_active.unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    touch_impl(&s);
+    assert!(lk(&s.session).last_active.unwrap() > before);
+    lock_impl(&s, false);
+    let q = lk(&s.session).last_active;
+    touch_impl(&s);
+    assert_eq!(lk(&s.session).last_active, q, "a quick-locked vault must not be kept alive by the window");
+}
+
+#[test]
+fn quick_lock_expires_after_auto_lock_time_and_never_lasts_past_the_cap() {
+    let d = tempfile::tempdir().unwrap();
+    let (s, _) = unlocked(d.path());
+    lock_impl(&s, false);
+    let mut ss = lk(&s.session);
+    assert!(ss.quick_allowed && ss.dek.is_some());
+    let q = ss.quick_since.unwrap();
+    assert!(!ss.expire(q + Duration::from_secs(4 * 60), 5, false, true));
+    assert!(!ss.expire(q + Duration::from_secs(QUICK_MAX_SECS - 1), 0, false, true));
+    assert!(ss.expire(q + Duration::from_secs(QUICK_MAX_SECS + 1), 0, false, true), "auto-lock off still has the cap");
+    let (s2, _) = unlocked(&d.path().join("b").tap_mkdir());
+    lock_impl(&s2, false);
+    let mut s2s = lk(&s2.session);
+    let q2 = s2s.quick_since.unwrap();
+    assert!(s2s.expire(q2 + Duration::from_secs(5 * 60 + 1), 5, false, true));
+    assert!(!s2s.quick_allowed || s2s.dek.is_none());
+}
+
+trait TapMkdir {
+    fn tap_mkdir(self) -> Self;
+}
+impl TapMkdir for PathBuf {
+    fn tap_mkdir(self) -> Self {
+        std::fs::create_dir_all(&self).unwrap();
+        self
+    }
+}
+
+#[test]
+fn resume_from_sleep_wipes_a_quick_locked_key_even_with_lock_on_sleep_off() {
+    let d = tempfile::tempdir().unwrap();
+    let (s, _) = unlocked(d.path());
+    lock_impl(&s, false);
+    let now = Instant::now();
+    assert!(lk(&s.session).expire(now, 0, true, false));
+    // an unlocked vault with "lock on sleep" off is the user's choice and stays open
+    let (s2, _) = unlocked(&d.path().join("b").tap_mkdir());
+    assert!(!lk(&s2.session).expire(now, 0, true, false));
+    assert!(lk(&s2.session).expire(now, 0, true, true));
+}
+
+#[test]
+fn quit_asks_once_when_unsaved_then_exits_on_the_second_try() {
+    let d = tempfile::tempdir().unwrap();
+    let s = state(d.path());
+    assert!(!should_ask_before_exit(&s), "nothing unsaved: quit at once");
+    s.unsaved.store(true, Ordering::SeqCst);
+    assert!(should_ask_before_exit(&s));
+    assert!(!should_ask_before_exit(&s), "a frozen window must not block a second quit");
+    // the window answered (kept editing): the next quit asks again
+    s.exit_asked.store(false, Ordering::SeqCst);
+    assert!(should_ask_before_exit(&s));
+}
+
+#[test]
+fn file_commands_need_a_path_picked_in_a_dialog_and_use_it_once() {
+    let d = tempfile::tempdir().unwrap();
+    let s = state(d.path());
+    let f = d.path().join("x.txt");
+    assert!(s.take_pick(&st(&f), Pick::Save).is_err());
+    s.remember_pick(&f, Pick::Save);
+    assert!(s.was_picked(&st(&f), Pick::Save));
+    assert!(s.take_pick(&st(&f), Pick::Save).is_ok());
+    assert!(s.take_pick(&st(&f), Pick::Save).is_err(), "one pick, one use");
+    for i in 0..40 {
+        s.remember_pick(&d.path().join(format!("{i}")), Pick::Save);
+    }
+    assert!(lk(&s.picked).len() <= 16);
+}
+
+#[test]
+fn reading_and_writing_files_is_refused_while_locked() {
+    let d = tempfile::tempdir().unwrap();
+    let s = state(d.path());
+    assert!(s.require_unlocked().is_err());
+    let (s2, _) = unlocked(&d.path().join("b").tap_mkdir());
+    assert!(s2.require_unlocked().is_ok());
+    lock_impl(&s2, false);
+    assert!(s2.require_unlocked().is_err(), "quick-locked counts as locked");
+}
+
+#[test]
+fn locked_window_cannot_change_protective_settings() {
+    let d = tempfile::tempdir().unwrap();
+    let s = state(d.path());
+    *lk(&s.config) = json!({ "captureProtection": true, "autoLockMinutes": 5, "theme": "dark" });
+    set_config_impl(&s, json!({ "captureProtection": false, "autoLockMinutes": 0, "backupFolder": "\\\\evil\\share", "theme": "light", "keyfiles": {} })).unwrap();
+    let c = lk(&s.config).clone();
+    assert_eq!(c["captureProtection"], json!(true));
+    assert_eq!(c["autoLockMinutes"], json!(5));
+    assert!(c.get("backupFolder").is_none());
+    assert_eq!(c["theme"], json!("light"), "harmless settings still save on the lock screen");
+}
+
+#[test]
+fn backup_folder_must_be_local_and_chosen_in_the_dialog() {
+    let d = tempfile::tempdir().unwrap();
+    let (s, _) = unlocked(d.path());
+    for bad in ["\\\\attacker\\share", "//attacker/share", "\\\\?\\UNC\\x\\y", "\\\\.\\pipe\\x"] {
+        assert!(set_config_impl(&s, json!({ "backupFolder": bad })).is_err(), "{bad}");
+    }
+    let folder = d.path().join("usb");
+    assert!(set_config_impl(&s, json!({ "backupFolder": st(&folder) })).is_err(), "not picked");
+    s.remember_pick(&folder, Pick::Folder);
+    set_config_impl(&s, json!({ "backupFolder": st(&folder) })).unwrap();
+    // unchanged or cleared is always fine
+    set_config_impl(&s, json!({ "backupFolder": st(&folder), "theme": "x" })).unwrap();
+    set_config_impl(&s, json!({ "backupFolder": "" })).unwrap();
+}
+
+#[test]
+fn only_links_saved_in_the_vault_can_be_opened() {
+    let pt = br#"{"entries":[{"fields":[{"kind":"url","value":"https://bank.example/login"},{"kind":"url","value":"shop.example"},{"kind":"url","value":"http://old.example"}]}]}"#;
+    assert!(link_in_vault(pt, "https://bank.example/login"));
+    assert!(link_in_vault(pt, "https://shop.example"), "scheme added by the window");
+    assert!(link_in_vault(pt, "http://old.example"));
+    assert!(!link_in_vault(pt, "https://evil.example/?d=secret"));
+    assert!(!link_in_vault(pt, "https://bank.example"), "only whole saved values");
+    assert!(!link_in_vault(pt, "file:///C:/Windows/system32/calc.exe"));
+    assert!(!link_in_vault(br#"{"v":"javascript:alert(1)"}"#, "javascript:alert(1)"));
+}
+
+#[test]
+fn open_link_refuses_when_locked() {
+    let d = tempfile::tempdir().unwrap();
+    let s = state(d.path());
+    assert!(check_link(&s, "https://x.example").is_err());
+}
+
+#[test]
+fn new_pins_need_six_digits() {
+    for bad in ["1234", "12345", "abcdef", "1234567890123", ""] {
+        assert!(check_new_pin(bad).is_err(), "{bad}");
+    }
+    assert!(check_new_pin("482193").is_ok());
+    // a 4-digit PIN set before this rule still unlocks (verify is unchanged)
+    let h = crypto::hash_pin(PIN).unwrap();
+    assert!(crypto::verify_pin(PIN, &h));
+}
+
+#[test]
+fn unlock_refuses_a_missing_vault_without_reading() {
+    let d = tempfile::tempdir().unwrap();
+    let s = state(d.path());
+    assert!(unlock_impl(&s, st(&d.path().join("none.vault")), "x".into(), None).is_err());
+    assert!(unlock_impl(&s, st(d.path()), "x".into(), None).is_err(), "a folder is not a vault");
+}
+
+#[test]
+fn stale_temp_files_are_removed_on_unlock_fresh_and_foreign_ones_kept() {
+    let d = tempfile::tempdir().unwrap();
+    let s = state(d.path());
+    let (p, _) = make_vault(d.path(), "v.vault", "pw-v", "{}");
+    let bdir = vault::backup_dir(&p);
+    std::fs::create_dir_all(&bdir).unwrap();
+    let old = std::time::SystemTime::now() - Duration::from_secs(3 * 60 * 60);
+    let mk = |path: PathBuf, aged: bool| {
+        std::fs::write(&path, b"x").unwrap();
+        if aged {
+            std::fs::File::options().write(true).open(&path).unwrap().set_modified(old).unwrap();
+        }
+        path
+    };
+    let stale_main = mk(d.path().join(".v.vault.tmp-abcd1234"), true);
+    let stale_backup = mk(bdir.join("v-20250101-000000-abcd.tmp"), true);
+    let fresh = mk(d.path().join(".v.vault.tmp-ffff0000"), false);
+    let other = mk(d.path().join("notes.tmp"), true);
+    let other_vault = mk(bdir.join("w-20250101-000000-abcd.tmp"), true);
+    unlock_impl(&s, st(&p), "pw-v".into(), None).unwrap();
+    assert!(!stale_main.exists() && !stale_backup.exists());
+    assert!(fresh.exists(), "a write may be under way");
+    assert!(other.exists() && other_vault.exists(), "never files this vault did not make");
+}
+
+#[test]
+fn stale_temp_sweep_spares_user_files_in_backup_folder() {
+    // backup folder may be any folder (Documents); only "<stem>-<stamp>.tmp" is ours
+    let d = tempfile::tempdir().unwrap();
+    let extra = d.path().join("docs");
+    std::fs::create_dir_all(&extra).unwrap();
+    let old = std::time::SystemTime::now() - Duration::from_secs(3 * 60 * 60);
+    let mk = |path: PathBuf| {
+        std::fs::write(&path, b"x").unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(old).unwrap();
+        path
+    };
+    let mine = mk(extra.join("my-report.tmp"));
+    let ours = mk(extra.join("my-20250101-000000-abcd.tmp"));
+    vault::clean_stale_temps(&d.path().join("my.vault"), Some(&extra));
+    assert!(mine.exists(), "user's own file deleted");
+    assert!(!ours.exists(), "our stale temp kept");
+}
+
+#[test]
+fn open_link_cannot_leak_a_password_as_a_host_name() {
+    // "https://" + any stored string used to pass, so a hostile window could send a password
+    // out as a DNS lookup by opening https://<password>
+    let pt = br#"{"entries":[{"fields":[{"kind":"password","value":"hunter2.example"},{"kind":"text","value":"https://user-notes.example"},{"kind":"url","value":"shop.example"}],"notes":"x","history":[{"fields":[{"kind":"url","value":"old.example"}]}]}]}"#;
+    assert!(!link_in_vault(pt, "https://hunter2.example"));
+    assert!(!link_in_vault(pt, "https://user-notes.example"), "only web address fields");
+    assert!(link_in_vault(pt, "https://shop.example"));
+    assert!(link_in_vault(pt, "https://old.example"));
+    assert!(!link_in_vault(br#"{"kind":"url","value":"https://a.example"}"#.as_slice(), "https://a.example/"));
+}
+
+#[test]
+fn a_file_picked_to_read_cannot_be_written_and_the_reverse() {
+    // e.g. the key file picked on the lock screen must not become writable after unlock
+    let d = tempfile::tempdir().unwrap();
+    let s = state(d.path());
+    let kf = d.path().join("my.key");
+    s.remember_pick(&kf, Pick::Open);
+    assert!(s.take_pick(&st(&kf), Pick::Save).is_err());
+    assert!(!s.was_picked(&st(&kf), Pick::Folder));
+    let out = d.path().join("out.csv");
+    s.remember_pick(&out, Pick::Save);
+    assert!(s.take_pick(&st(&out), Pick::Open).is_err());
+    assert!(s.take_pick(&st(&kf), Pick::Open).is_ok());
+}
+
+#[test]
+fn backstop_survives_a_huge_auto_lock_setting() {
+    // a panic here would kill the watcher thread and with it every later backstop lock
+    let mut s = Session { dek: Some(zeroize::Zeroizing::new([1u8; 32])), unlocked: true, last_active: Some(Instant::now()), ..Default::default() };
+    assert!(!s.expire(Instant::now(), u64::MAX / 60, false, false));
+    assert!(!s.expire(Instant::now(), u64::MAX, false, false));
+}
+
+// ---------- round 4b: fixes from the second security review ----------
+
+#[test]
+fn save_picks_refuse_programs_scripts_and_shortcuts() {
+    for bad in ["a.exe", "update.CMD", "x.bat", "run.ps1", "s.vbs", "l.lnk", "w.url", "h.hta", "x.cmd.", "x.cmd  ", "m.msi", "r.reg"] {
+        assert!(runnable(Path::new(bad)), "{bad}");
+    }
+    for ok in ["export.csv", "vault.json", "backup.vault", "vault.key", "photo.png", "notes", "x.cmd.txt"] {
+        assert!(!runnable(Path::new(ok)), "{ok}");
+    }
+}
+
+#[test]
+fn locking_forgets_every_pick() {
+    let d = tempfile::tempdir().unwrap();
+    let (s, _) = unlocked(d.path());
+    let f = d.path().join("in.csv");
+    s.remember_pick(&f, Pick::Open);
+    lock_impl(&s, false);
+    unlock_impl(&s, st(&d.path().join("v.vault")), "pw-v".into(), None).unwrap();
+    assert!(s.take_pick(&st(&f), Pick::Open).is_err());
+}
+
+#[test]
+fn network_and_device_paths_are_refused_for_vaults_and_key_files() {
+    let d = tempfile::tempdir().unwrap();
+    let s = state(d.path());
+    for p in ["\\\\attacker\\s\\x.vault", "//attacker/s/x.vault", "\\\\?\\UNC\\a\\b.vault", "\\\\.\\pipe\\x"] {
+        assert!(!vault_exists(p.into()), "{p}");
+        assert!(unlock_impl(&s, p.into(), "x".into(), None).err().unwrap().contains("network"), "{p}");
+        assert!(create_vault_impl(&s, p.into(), "x".into(), None, "{}".into()).unwrap_err().contains("network"), "{p}");
+        assert!(unlock_recovery_impl(&s, p.into(), "k".into(), "n".into(), None).err().unwrap().contains("network"), "{p}");
+        assert!(read_keyfile(&Some(p.into())).is_err(), "{p}");
+    }
+}
+
+#[test]
+fn network_vault_paths_never_enter_the_config() {
+    let d = tempfile::tempdir().unwrap();
+    let s = state(d.path());
+    *lk(&s.config) = json!({ "lastVault": "C:\\v\\a.vault" });
+    set_config_impl(&s, json!({ "lastVault": "\\\\evil\\s\\a.vault", "recentVaults": ["C:\\v\\a.vault", "\\\\evil\\s\\b.vault", "//evil/c"] })).unwrap();
+    let c = lk(&s.config).clone();
+    assert_eq!(c["lastVault"], json!("C:\\v\\a.vault"));
+    assert_eq!(c["recentVaults"], json!(["C:\\v\\a.vault"]));
+}
+
+#[test]
+fn an_old_network_backup_folder_receives_nothing() {
+    let d = tempfile::tempdir().unwrap();
+    let (s, _) = unlocked(d.path());
+    lk(&s.config)["backupFolder"] = json!("\\\\127.0.0.1\\nonexistent-share-for-test");
+    // must not try the share at all (no warning about it either)
+    assert_eq!(save_impl(&s, r#"{"n":1}"#.into()).unwrap(), None);
+}
+
+#[test]
+fn quick_unlock_refuses_an_expired_key_even_without_the_watcher() {
+    let d = tempfile::tempdir().unwrap();
+    let (s, _) = unlocked(d.path());
+    lock_impl(&s, false);
+    lk(&s.session).quick_since = Some(Instant::now() - Duration::from_secs(QUICK_MAX_SECS + 5));
+    let mut t = lk(&s.tracker);
+    assert!(quick_ready(&s, &mut t).is_err());
+    drop(t);
+    assert!(lk(&s.session).dek.is_none(), "the key is wiped, not just refused");
 }

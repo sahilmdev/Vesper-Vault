@@ -135,7 +135,7 @@ export function withHistory(prev: Entry, next: Entry): Entry {
   if (!changed) return next;
   // only a new value counts: not reordering or removing, and not a PIN unless the entry has nothing else
   const judged = primaryPassword(next) ? realPasswords(next) : next.fields.filter(f => f.kind === 'password' && f.value);
-  const before = new Set(prev.fields.map(f => f.value));
+  const before = new Set(prev.fields.filter(f => f.kind === 'password').map(f => f.value));
   return {
     ...next,
     passwordChangedAt: judged.some(f => !before.has(f.value)) ? Date.now() : next.passwordChangedAt,

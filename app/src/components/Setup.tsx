@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { api, dialogs, parseError } from '../api';
+import { api, dialogs, onBackendEvent, parseError } from '../api';
 import { flushLock, useStore } from '../store';
 import { emptyVault, FOLDER_COLORS } from '../lib/defaults';
 import { strength } from '../lib/strength';
@@ -28,6 +28,44 @@ export function Setup() {
   const s = strength(pw);
   // Clear a validation message as soon as the user changes what it was about.
   useEffect(() => { setErr(''); }, [pw, pw2, useKeyfile, keyfile, path]);
+
+  // Last step: the new vault is already open in Rust while the recovery key is shown. Lock it on the
+  // same triggers as an open vault (idle, Windows lock or sleep, minimise, tray), or it would sit
+  // unlocked for as long as this screen stays up.
+  const open = step === 4 && !!pending;
+  useEffect(() => {
+    if (!open) return;
+    let done = false, last = Date.now(), lastTouch = 0;
+    const lockNow = async () => {
+      if (done) return;
+      done = true;
+      setRecovery(''); setPending(null);
+      try { await api.lock(true); } catch { /* ignore */ }
+      const st = useStore.getState();
+      await st.boot().catch(() => {});
+      st.toast('The new vault was locked before you opened it. Unlock it with your password; if you did not save the recovery key, create a new one in Settings.', 'error');
+    };
+    const act = () => { const n = Date.now(); if (n - last > 1000) { last = n; if (n - lastTouch > 15000) { lastTouch = n; api.touch().catch(() => {}); } } };
+    const evs = ['pointerdown', 'keydown', 'wheel', 'mousemove'] as const;
+    evs.forEach(e => window.addEventListener(e, act, { passive: true }));
+    const timer = setInterval(() => { const m = useStore.getState().config.autoLockMinutes; if (m > 0 && Date.now() - last > m * 60000) lockNow(); }, 5000);
+    const hidden = () => { if (useStore.getState().config.lockOnMinimize) lockNow(); };
+    const vis = () => { if (document.hidden) hidden(); };
+    document.addEventListener('visibilitychange', vis);
+    const offs = [
+      onBackendEvent('backend-lock', lockNow),
+      onBackendEvent('tray-lock', lockNow),
+      onBackendEvent('window-hidden', hidden),
+      onBackendEvent('system-lock', () => { if (useStore.getState().config.lockOnSystemLock) lockNow(); }),
+    ];
+    return () => {
+      done = true;
+      evs.forEach(e => window.removeEventListener(e, act));
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', vis);
+      offs.forEach(p => p.then(off => off()).catch(() => {}));
+    };
+  }, [open]);
 
   async function pickLocation() {
     try {

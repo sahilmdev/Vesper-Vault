@@ -140,8 +140,11 @@ pub fn encode(header: &Header, dek: &[u8; 32], payload: &[u8]) -> Result<Vec<u8>
 /// The header is only authenticated after the DEK is unwrapped, so its KDF parameters are
 /// attacker-controlled when Argon2 runs. Bound them so a crafted file cannot make us allocate
 /// gigabytes or spin for hours (DoS / abort on allocation failure).
+/// Bounds for the key-derivation settings read from a file. They run before the file is
+/// authenticated, so a crafted file must not be able to demand gigabytes of memory or minutes of
+/// work: 256 MiB, 16 passes and 8 lanes are 4x the defaults and well above anything we write.
 fn kdf_sane(k: &KdfParams) -> bool {
-    (8..=1024 * 1024).contains(&k.m) && (1..=64).contains(&k.t) && (1..=16).contains(&k.p)
+    (8..=256 * 1024).contains(&k.m) && (1..=16).contains(&k.t) && (1..=8).contains(&k.p)
 }
 
 /// (header, authenticated bytes, nonce, ciphertext)
@@ -340,6 +343,39 @@ fn list_backups(dir: &Path, stem: &str) -> Result<Vec<PathBuf>, VaultError> {
     Ok(fs::read_dir(dir)?.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| stamp_of(p, stem).is_some()).collect())
 }
 
+/// Temp files older than this are left over from a crash (a write takes seconds at most).
+const STALE_TEMP_SECS: u64 = 60 * 60;
+
+/// Removes temp files a crash left behind: ".<vault>.tmp-xxxx" next to the vault and
+/// "<stem>-<stamp>.tmp" in its backup folders. Only names this app makes, only old ones.
+pub fn clean_stale_temps(vault: &Path, extra: Option<&Path>) {
+    let old = |p: &Path| {
+        fs::metadata(p).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age.as_secs() > STALE_TEMP_SECS)
+    };
+    let sweep = |dir: &Path, hit: &dyn Fn(&str) -> bool| {
+        let Ok(rd) = fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let (name, p) = (e.file_name().to_string_lossy().to_string(), e.path());
+            if hit(&name) && e.file_type().is_ok_and(|t| t.is_file()) && old(&p) {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    };
+    let (Some(dir), Some(file)) = (vault.parent(), vault.file_name().and_then(|n| n.to_str())) else { return };
+    let prefix = format!(".{file}.tmp-");
+    sweep(dir, &|n| n.starts_with(&prefix));
+    let stem = stem_of(vault);
+    // exactly "<stem>-<stamp>.tmp": a user's "<stem>-notes.tmp" in a chosen backup folder stays
+    let backup = |n: &str| {
+        let l = n.to_ascii_lowercase();
+        l.strip_suffix(".tmp").is_some_and(|b| stamp_of(Path::new(&format!("{b}.vault")), stem).is_some())
+    };
+    sweep(&backup_dir(vault), &backup);
+    if let Some(x) = extra {
+        sweep(x, &backup);
+    }
+}
+
 fn stem_of(file: &Path) -> &str {
     file.file_stem().and_then(|s| s.to_str()).unwrap_or("vault")
 }
@@ -437,6 +473,15 @@ mod tests {
     use super::*;
 
     const K: KdfParams = KdfParams::TEST;
+
+    #[test]
+    fn kdf_bounds_refuse_costly_crafted_settings() {
+        assert!(kdf_sane(&KdfParams::DEFAULT));
+        assert!(!kdf_sane(&KdfParams { m: 1024 * 1024, t: 3, p: 4 }), "1 GiB");
+        assert!(!kdf_sane(&KdfParams { m: 64 * 1024, t: 64, p: 4 }));
+        assert!(!kdf_sane(&KdfParams { m: 64 * 1024, t: 3, p: 16 }));
+        assert!(kdf_sane(&KdfParams { m: 256 * 1024, t: 16, p: 8 }));
+    }
 
     fn new_vault(pw: &str, kf: Option<&[u8]>) -> NewVault {
         create(pw, kf, K).unwrap()
